@@ -1,0 +1,47 @@
+c-----------------------------------------------------------------------
+c     Double Mach reflection: boundary ids for the dgComp plugin.
+c     [DGCOMP] boundaryTypeMap = inflow, symmetry, outflowNeumann
+c       1  inflow          left and top (v  ), bottom for x < 1/6
+c       2  symmetry        bottom for x > 1/6 (reflecting wall), z faces
+c       3  outflowNeumann  right (O  )
+c     Same split of the bottom boundary as CompNek5000 dmr2d usrdat2.
+c-----------------------------------------------------------------------
+      subroutine usrdat2
+      include 'SIZE'
+      include 'TOTAL'
+
+      integer iel,ifc,i,j,k,npts
+      integer kx1,kx2,ky1,ky2,kz1,kz2
+      real xavg,ymax
+
+      do iel=1,nelt
+      do ifc=1,2*ndim
+         if (cbc(ifc,iel,1) .eq. 'v  ') boundaryID(ifc,iel) = 1
+         if (cbc(ifc,iel,1) .eq. 'O  ') boundaryID(ifc,iel) = 3
+         if (cbc(ifc,iel,1) .eq. 'SYM') then
+            boundaryID(ifc,iel) = 2
+c           bottom faces (every node at y = 0) left of the wedge tip:
+c           post-shock inflow
+            call facind(kx1,kx2,ky1,ky2,kz1,kz2,lx1,ly1,lz1,ifc)
+            xavg = 0.
+            ymax = 0.
+            npts = 0
+            do k=kz1,kz2
+            do j=ky1,ky2
+            do i=kx1,kx2
+               xavg = xavg + xm1(i,j,k,iel)
+               ymax = max(ymax,abs(ym1(i,j,k,iel)))
+               npts = npts + 1
+            enddo
+            enddo
+            enddo
+            xavg = xavg/npts
+            if (ymax .lt. 1.e-8 .and. xavg .lt. 1./6.)
+     $         boundaryID(ifc,iel) = 1
+         endif
+      enddo
+      enddo
+
+      return
+      end
+c-----------------------------------------------------------------------

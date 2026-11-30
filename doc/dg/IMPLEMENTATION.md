@@ -6,27 +6,27 @@ This document describes how the CompNek5000 DGSEM solver is laid out in nekRS. F
 
 **Rule:** when you port, move or stub a Fortran routine, update its row here in the same commit.
 
-Last updated: 2026-11-25
+Last updated: 2026-11-30
 
 ---
 
 ## 1. Why there are only three plugin files
 
-`CompNek5000/src` has 14 Fortran files plus the `COMPRESS` include, about 4.3k lines. The plugin has 1.6k lines in three files.
+`CompNek5000/src` has 14 Fortran files plus the `COMPRESS` include, about 4.3k lines. The plugin has 2.8k lines in three files.
 
 | file | lines | role |
 |---|---|---|
-| `src/app/nrs/plugins/dgComp.hpp` | 148 | public API (`dgComp::` namespace), primitive field indices `dgComp::prim` |
-| `src/app/nrs/plugins/dgComp.cpp` | 765 | host side: options, thermo input, memory, face exchange setup, RK driver, checkpoint fields |
-| `src/app/nrs/plugins/kernels/dgComp.okl` | 698 | device kernels, one per pointwise or per-element operation |
+| `src/app/nrs/plugins/dgComp.hpp` | 215 | public API (`dgComp::` namespace), primitive field indices `dgComp::prim`, boundary codes `dgComp::bc` |
+| `src/app/nrs/plugins/dgComp.cpp` | 1168 | host side: options, thermo and transport input, memory, face exchange setup, boundary setup, RK driver, checkpoint fields |
+| `src/app/nrs/plugins/kernels/dgComp.okl` | 1447 | device kernels, one per pointwise or per-element operation |
 
 The code is short for three reasons.
 
-1. **Most of the physics is not ported yet.** The plugin is at milestone M1. The inviscid fluxes are in (KEP volume flux; LLF, HLL, HLLC and blended interface fluxes), and so are the BR1 viscous terms with mixture-averaged transport. The EC volume flux, the boundary conditions, the CFL, entropy viscosity, the limiter and the chemistry are absent. That accounts for about 2.5k of the 4.3k Fortran lines; see the *Status* column in §3. The plugin grows as those land. The kernels stay in `dgComp.okl`, which can be split per topic later (for example `dgFlux.okl`, `dgViscous.okl`) without changing the API.
+1. **Most of the physics is not ported yet.** The plugin is at milestone M1. The inviscid fluxes are in (KEP and EC volume fluxes; LLF, HLL, HLLC and blended interface fluxes), and so are the BR1 viscous terms with mixture-averaged transport and the boundary conditions. The CFL, entropy viscosity, the limiter and the chemistry are absent. That accounts for about 2.5k of the 4.3k Fortran lines; see the *Status* column in §3. The plugin grows as those land. The kernels stay in `dgComp.okl`, which can be split per topic later (for example `dgFlux.okl`, `dgViscous.okl`) without changing the API.
 2. **nekRS supplies what the Fortran built by hand.** These include `full2face`, `gs_op` on `dg_hndlx`, `bm1`/`jacmi`, `rxm1..tzm1`, `area`/`unx`, `dg_setup` and the `.fld` I/O. In nekRS they are `mesh->vmapM`, `oogs` on `mesh->globalFaceIds`, `mesh->o_vgeo`/`o_sgeo`, `mesh->o_LMM` and the checkpoint writer.
 3. **Small Fortran helpers become one line inside a kernel.** For example `eval_EOS_D` is `rho = p / (Ru T sum(Y/W))` in `dgConserved`, and `eval_dgeh` is `h = (rhoE + p)/rho` in `dgPrimitives`.
 
-Case-specific code from `base.usr` (initial condition, statistics) lives in the example's `.udf`, not in the plugin. See §4.
+Case-specific code from `base.usr` (initial condition, statistics, boundary data) lives in the example's `.udf`, not in the plugin. See §4. Case device kernels go in a separate `<case>.oudf`, which the udf includes inside `#ifdef __okl__` (`dgCompHIT.oudf`, `dgCompDMR3D.oudf`).
 
 ## 2. Layout and call flow
 
@@ -45,6 +45,8 @@ Case-specific code from `base.usr` (initial condition, statistics) lives in the 
 | `vis1, cond1, diff1` (μ, λ, ρD_k) | `o_trans`, `p_Nspec + 2` fields: μ, λ, ρD_k (viscous only) |
 | BR1 gradients (`gradU`, `gradT`, ...), viscous fluxes, their face traces | `o_grad` (`3·Nvisc` fields, `[(3g+d)·offset]`), `o_vflux` (same layout), `o_vfaceM` / `o_vfaceP` (`Nvisc` normal-flux fields of stride `faceOffset`) |
 | Cantera transport fits (inside Cantera) | `o_viscFit`, `o_condFit`, `o_diffFit` from `visc/cond/diff.dat` |
+| `cbc`, `boundaryID` per face, the BC branches of `compbc_setup` | `o_bcType` (one `dgComp::bc` code per trace node, from `mesh->EToB` and `[DGCOMP] boundaryTypeMap`) |
+| boundary values from `userbc_comp` (`ux, uy, uz, pa, temp, ps(k)` per face point) | `o_bcData` (`5 + nspec` fields of stride `faceOffset`: u, v, w, p, T, Y_k), filled by the case through `dgComp::setBoundaryData`; `o_xyzFace` (trace node coordinates, `dgComp::o_faceCoords()`) |
 | `lmf, enmu, enhe, rhoS1/2, wdot, ss` | not allocated yet (M3 to M4) |
 
 `Nvisc = 4 + (nspec > 1 ? nspec : 0)`: the gradient variables are u, v, w, T and, for a mixture, X_k. The viscous fluxes reuse the same count: ρu, ρv, ρw, ρE and ρY_k.
@@ -61,7 +63,10 @@ nekRS time loop (solver = none, so nekRS only advances time and writes checkpoin
    │   └─ 3 stages:
    │       ├─ computeRhs(t)                     [dgrhs.f::getdgrhs, advect.f::advect]
    │       │   ├─ dgTraceGather + oogs add      [fluxLF.f::sum_neighbor_vars]
-   │       │   ├─ dgVolumeRhsHex3D  (KEP)       [advect.f::advect_volInt, getFlux_KEP]
+   │       │   ├─ boundary faces:               [compbc.f::compbc_flux]
+   │       │   │   ├─ bcDataFunc(t, o_bcData)   [userbc_comp, case udf]
+   │       │   │   └─ dgBoundaryState           [ghost state into faceP]
+   │       │   ├─ dgVolumeRhsHex3D (KEP | EC)   [advect.f::advect_volInt, getFlux_KEP, getFlux_EC]
    │       │   ├─ dgSurfaceFluxHex3D            [advect.f::advect_interface, fluxLF.f::eval_lmf, riemann.f]
    │       │   ├─ dgSurfaceLiftHex3D            [the area/bm1 lift inside advect_interface]
    │       │   └─ viscous = yes:                [dgrhs.f -> viscous.f::viscous]
@@ -69,6 +74,7 @@ nekRS time loop (solver = none, so nekRS only advances time and writes checkpoin
    │       │       ├─ dgViscGradHex3D × Nvisc   [dgdiv.f::dgGrad_weak + entrovisc.f::liftGrad]
    │       │       ├─ dgViscFlux                [viscous.f::eval_visc_U, eval_visc_EY]
    │       │       ├─ dgViscTraceGather + oogs  [full2face of F·n + gs_op add]
+   │       │       ├─ dgViscBoundary            [compbc.f::compbc_visc]
    │       │       └─ dgViscDivHex3D × Nvisc    [entrovisc.f::divQ_weak]
    │       ├─ dgSSPRKStage                      [SSPRK3 stage update]
    │       └─ dgPrimitives                      [compvar.f::eval_dependent_vars]
@@ -79,7 +85,9 @@ nekRS time loop (solver = none, so nekRS only advances time and writes checkpoin
 
 **Sign convention:** the Fortran `rkRHS` is −dU/dt. `o_rhs` in nekRS is +dU/dt. Keep this in mind when you compare dumps.
 
-**Status.** With `viscous = no` a nekRS run matches a Nek5000 run with `ifviscous = .false.`; the inviscid HLLC compHIT matches to 12-13 digits (TRACKER B-05). With `viscous = yes` (BR1, T-31; fit-based transport, T-50) the viscous HLLC compHIT matches CompNek5000 to about 1e-7 relative over 4.5 τ0. The transport inside `computeRhs` is evaluated at stage states; `dgComp::computeTransport()` evaluates it at the end-of-step state, which is what the Fortran `vis1` holds when `userchk` runs. Setup aborts on any boundary face (fully periodic meshes only, until T-36).
+**Status.** With `viscous = no` a nekRS run matches a Nek5000 run with `ifviscous = .false.`; the inviscid HLLC compHIT matches to 12-13 digits (TRACKER B-05). With `viscous = yes` (BR1, T-31; fit-based transport, T-50) the viscous HLLC compHIT matches CompNek5000 to about 1e-7 relative over 4.5 τ0. The transport inside `computeRhs` is evaluated at stage states; `dgComp::computeTransport()` evaluates it at the end-of-step state, which is what the Fortran `vis1` holds when `userchk` runs. The EC volume flux (T-49) and the boundary conditions (T-36) are written but not compiled or run yet; `dgCompDMR3D` is their first test.
+
+**Boundary faces in nekRS form.** The face exchange adds nothing at a boundary node, so `faceP = faceM` there after the oogs add. `dgBoundaryState` then sets `faceP = faceM + ghost`, and every interface kernel reads the ghost as the P state with no boundary branch of its own. For the viscous terms the BR1 gradient lift sees the same ghost through `faceP`; `dgViscBoundary` sets the normal viscous flux on the P side (zero energy and species flux at wall and symmetry faces, interior flux elsewhere).
 
 **BR1 in nekRS form.**
 - Gradient: strong derivative in each element plus the central lift ½(q_P − q_M)·n·WSJ·IJW on each face node. The exchanged q are the M+P primitives already in `o_faceP`, so there is no second exchange for the gradients.
@@ -149,7 +157,7 @@ Names without a file are in `dgComp.cpp` (host) or `kernels/dgComp.okl` (kernels
 | `advect` | `computeRhs` | ported | orchestration only |
 | `advect_volInt` | `dgVolumeRhsHex3D` | ported (KEP) | T-18. Primitives in shared memory, thread (i,j) loops over k, Σ_l 2 D_il F#(i,l)·(metrics at i) in r, s, t; writes rhs = −rkRHS |
 | `getFlux_KEP` | `kepFluxAdd` | ported | T-18 |
-| `getFlux_EC`, `ecAvg`, `ecLog` | — | todo | T-49; setup aborts on `volumeFlux = ec` |
+| `getFlux_EC`, `ecAvg`, `ecLog` | `ecFluxAdd`, `logMean` in `dgVolumeRhsHex3D` (`volumeFlux = ec`) | ported | T-49. Gouasmi et al. (2020) multicomponent flux; npa <= 5 as in `runcomp.f`. Not compiled yet |
 | `advect_interface` (LLF) | `dgSurfaceFluxHex3D` (`riemannSolver = llf`) + `dgSurfaceLiftHex3D` | ported | T-19. Dissipation −½λ(U_P − U_M) |
 
 ### riemann.f — HLL / HLLC
@@ -172,8 +180,9 @@ Names without a file are in `dgComp.cpp` (host) or `kernels/dgComp.okl` (kernels
 
 | Fortran | nekRS | status | notes / task |
 |---|---|---|---|
-| `compbc`, `compbc_setup`, `compbc_flux` | (planned: `EToB > 0` branch in `dgSurfaceFluxHex3D`) | todo | T-36 (M3). Not needed for periodic HIT; setup aborts if the mesh has any boundary face |
-| `compbc_visc` | — | todo | T-36 with T-31 |
+| `compbc`, `compbc_setup` | boundary block in `setupImpl`: `o_bcType` from `mesh->EToB` and `[DGCOMP] boundaryTypeMap`, `o_xyzFace`, `o_bcData` | ported | T-36. Codes `dgComp::bc`: wall, symmetry, inflow, inflowPInt, outflow, outflowNeumann |
+| `compbc_flux` (ghost state per bc type) | `dgBoundaryState`, called in `computeRhs` after the face exchange | ported | T-36. Wall: u → −u. Symmetry: normal velocity mirrored. Inflow: u, p, T, Y from `o_bcData` (inflowPInt keeps the interior p). Outflow: user p, interior T, W̄, u. OutflowNeumann: ghost = interior. Ghost keeps the interior γ, ρE = ρh − p. Not compiled yet |
+| `compbc_visc` | `dgViscBoundary` | ported | T-36 with T-31. Momentum: interior F·n. Energy and species: zero at wall and symmetry (adiabatic, impermeable), interior F·n at inflow and outflow |
 
 ### compcfl.f — time-step limits
 
@@ -243,7 +252,16 @@ Names without a file are in `dgComp.cpp` (host) or `kernels/dgComp.okl` (kernels
 | `check_cons` (cons.dat) | `checkConservation` | ported |
 | `post_inst`, `get_xyzpts` | — | todo (post-processing) |
 | `uservp`, `userf`, `userq`, `userbc` | — | n/a (the DG path does not call them) |
-| `userbc_comp` | — | todo with T-36 |
+| `userbc_comp` | — | n/a (periodic box). Cases with boundaries pass `dgComp::setBoundaryData`; see `dgCompDMR3D.udf` |
+
+### dmr2d `.usr` → dgCompDMR3D
+
+| dmr2d .usr | dgCompDMR3D | status |
+|---|---|---|
+| `usrdat2` (bottom split at x = 1/6, `cbc` → bc type) | `dgCompDMR3D.usr` `usrdat2` (`boundaryID` 1 inflow, 2 symmetry, 3 outflowNeumann) | written |
+| `dmr_state` / `useric` | `dmrState` kernel in `dgCompDMR3D.oudf` + `dgComp::conservedFromPrimitives` | written |
+| `userbc_comp` (moving-shock inflow) | `dgComp::setBoundaryData` lambda running `dmrState` on `dgComp::o_faceCoords()` at the stage time | written |
+| AV, positivity limiter | — | todo (T-37, T-38) |
 
 ## 5. Comparing with a Nek5000 run
 

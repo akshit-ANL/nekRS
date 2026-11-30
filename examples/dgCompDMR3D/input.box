@@ -1,0 +1,26 @@
+dgCompDMR3D.rea
+-3                     spatial dimension  ( < 0 --> generate .rea/.re2 pair)
+1                      number of fields
+#=======================================================================
+#
+#    Double Mach reflection, quasi-2D slab: 96 x 24 x 1 elements on
+#    [0,4] x [0,1] x [0,1/24] (h = 1/24, so x = 1/6 is an element edge).
+#    Same x-y mesh as CompNek5000 dg_examples/dmr2d.
+#
+#    bc order: x-min, x-max, y-min, y-max, z-min, z-max
+#    dgCompDMR3D.usr turns these into boundary ids:
+#      v   -> 1 (inflow)          left, top
+#      SYM -> 2 (symmetry)        bottom (wall for x > 1/6), z faces
+#             1 (inflow)          bottom faces with x < 1/6
+#      O   -> 3 (outflowNeumann)  right
+#
+#    Note that the character bcs _must_ have 3 spaces.
+#
+#=======================================================================
+#
+Box
+-96  -24  -1                                         nelx,nely,nelz for Box
+0 4.0 1.                                             x0,x1,gain
+0 1.0 1.                                             y0,y1,gain
+0 0.041666666666666664 1.                            z0,z1,gain
+v  ,O  ,SYM,v  ,SYM,SYM                              bc's  (3 chars each!)

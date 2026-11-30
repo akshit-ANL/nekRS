@@ -27,8 +27,11 @@
 //   blendSw0 = 0.01           # hllcBlend: |dp|/(pL+pR) where HLL starts  (userparam06)
 //   blendSw1 = 0.1            # hllcBlend: ... where it is pure HLL, <= blendSw0 means 10 blendSw0 (userparam07)
 //   blendSwRho = 0.1          # hllcBlend: density-jump damping at subsonic faces (userparam08)
-//   volumeFlux = kep          # kep | ec        (ifVolEC; ec not implemented yet)
-//   viscous = yes             # ifviscous: BR1 viscous terms (fully periodic meshes for now)
+//   volumeFlux = kep          # kep | ec        (ifVolEC; ec needs npa <= 5)
+//   viscous = yes             # ifviscous: BR1 viscous terms
+//   boundaryTypeMap = inflow, symmetry, outflowNeumann
+//                             # one type per boundary id 1..Nbid (see dgComp::bc below);
+//                             # not needed on fully periodic meshes
 //   transport = fits          # constant | fits; default fits for nasa, constant for perfectGas
 //                             #   fits: Cantera mixture-averaged transport evaluated from its
 //                             #   polynomial fits in visc.dat, cond.dat, diff.dat
@@ -62,11 +65,39 @@
 // Primitive layout (see dgComp::prim):
 //   rho, u, v, w, p, T, gamma, a, h(=(rhoE+p)/rho), W(mean molar mass), Y_k ...
 
+#include <functional>
+
 #include "nrs.hpp"
 #include "nekInterfaceAdapter.hpp"
 
 namespace dgComp
 {
+
+// Boundary types, port of CompNek5000 compbc.f. [DGCOMP] boundaryTypeMap
+// lists one name per boundary id (nek boundaryID, set in usrdat2 or by the
+// mesh), in order 1..Nbid; the CompNek5000 cbc name works as an alias.
+// The ghost state keeps the interior gamma; rho E = rho h - p.
+//   wall            (W  )  no-slip adiabatic wall: u_ghost = -u
+//   symmetry        (SYM)  slip wall / symmetry: normal velocity reflected
+//                          (alias slipWall)
+//   inflow          (v  )  u, v, w, p, T, Y from setBoundaryData, rho from the EOS
+//   inflowPInterior (vvv)  as inflow, p from the interior
+//   outflow         (O  )  p from setBoundaryData, rho from the EOS with the
+//                          interior T and W, h, u, Y from the interior
+//   outflowNeumann  (ON )  ghost = interior (zero gradient)
+// BR1 viscous terms: the gradient lift uses the ghost primitives; the face
+// flux of the momentum rows is the interior one, energy and species rows
+// have zero flux at wall/symmetry and the interior flux at inflow/outflow.
+namespace bc
+{
+constexpr int NONE = 0; // interior or periodic face
+constexpr int WALL = 1;
+constexpr int SYMMETRY = 2;
+constexpr int INFLOW = 3;
+constexpr int INFLOW_PINT = 4;
+constexpr int OUTFLOW = 5;
+constexpr int OUTFLOW_NEUMANN = 6;
+} // namespace bc
 
 namespace prim
 {
@@ -152,6 +183,26 @@ occa::memory computeTransport();
 // With nspec = 1 no mass fraction is written (Y = 1).
 // The mapping is printed at setup.
 void addCheckpointFields(const std::vector<std::string> &speciesNames = {});
+
+// Boundary data for inflow and outflow faces, set once after setup().
+// The callback is called before every RHS evaluation (each SSPRK3 stage, at
+// the stage time) and fills o_bcData on the trace:
+//   o_bcData[sk + c*faceStride()], sk = 0 .. Ntrace()-1, c =
+//     0, 1, 2  u, v, w
+//     3        p
+//     4        T
+//     5 + k    Y_k (ignored with nspec = 1, Y = 1)
+// Trace node sk = (e*Nfaces + f)*Nfp + n lies at o_faceCoords()
+// (x, y, z with the same stride) and has the type o_boundaryType()[sk]
+// (dgComp::bc, int). Only inflow nodes (all fields), inflowPInterior nodes
+// (all but p) and outflow nodes (p only) are read; filling every node is fine.
+// The buffer starts at zero and keeps its values between calls.
+using boundaryDataFunc = std::function<void(double time, occa::memory o_bcData)>;
+void setBoundaryData(boundaryDataFunc f);
+occa::memory o_boundaryType();
+occa::memory o_faceCoords();
+dlong faceStride();
+dlong Ntrace();
 
 int Nspec();
 int Neq();

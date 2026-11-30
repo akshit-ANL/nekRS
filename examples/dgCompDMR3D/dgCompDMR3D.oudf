@@ -1,0 +1,67 @@
+// Device kernels for dgCompDMR3D.udf (included inside #ifdef __okl__).
+
+// Exact double Mach reflection state (Woodward & Colella 1984), port of
+// CompNek5000 dmr2d dmr_state. A shock of Mach Ms runs into gas at rest,
+// rho0 = gamma, p0 = 1 (so a0 = 1), at 60 degrees to the x axis; its foot is
+// at x = 1/6 at t = 0 and it moves at Ms normal to itself:
+//   post-shock where x < 1/6 + (y + 2 Ms t)/sqrt(3)
+// Post-shock state from the normal-shock (Rankine-Hugoniot) relations:
+//   rho1 = rho0 (gamma+1) Ms^2 / ((gamma-1) Ms^2 + 2)
+//   p1   = p0 (1 + 2 gamma/(gamma+1) (Ms^2 - 1))
+//   |u1| = Ms (1 - rho0/rho1), directed 30 degrees below the x axis
+// Ms = 10, gamma = 1.4 gives rho1 = 8, p1 = 116.5, |u1| = 8.25.
+void dmrPoint(const dfloat x,
+              const dfloat y,
+              const dfloat t,
+              const dfloat Ms,
+              const dfloat gamma,
+              dfloat *rho,
+              dfloat *u,
+              dfloat *v,
+              dfloat *p)
+{
+  const dfloat sqrt3 = 1.7320508075688772;
+  const dfloat xs = 1.0 / 6.0 + (y + 2 * Ms * t) / sqrt3;
+  const dfloat rho0 = gamma;
+  const dfloat p0 = 1.0;
+  if (x < xs) {
+    const dfloat M2 = Ms * Ms;
+    const dfloat rho1 = rho0 * (gamma + 1) * M2 / ((gamma - 1) * M2 + 2);
+    const dfloat un = Ms * (1 - rho0 / rho1);
+    *rho = rho1;
+    *p = p0 * (1 + 2 * gamma / (gamma + 1) * (M2 - 1));
+    *u = un * 0.5 * sqrt3; // cos(30 deg)
+    *v = -un * 0.5;        // -sin(30 deg)
+  } else {
+    *rho = rho0;
+    *p = p0;
+    *u = 0;
+    *v = 0;
+  }
+}
+
+// state[n + c*stride] = u, v, w, p, T (c = 0..4) at (x[n], y[n]), time t,
+// with T = p/(rho R). The same layout serves the initial condition on the
+// volume nodes and dgComp's boundary data on the trace nodes.
+@kernel void dmrState(const dlong N,
+                      const dlong stride,
+                      const dfloat t,
+                      const dfloat Ms,
+                      const dfloat gamma,
+                      const dfloat Rgas,
+                      @ restrict const dfloat *x,
+                      @ restrict const dfloat *y,
+                      @ restrict dfloat *state)
+{
+  for (dlong n = 0; n < N; ++n; @tile(p_blockSize, @outer, @inner)) {
+    if (n < N) {
+      dfloat rho, u, v, p;
+      dmrPoint(x[n], y[n], t, Ms, gamma, &rho, &u, &v, &p);
+      state[n + 0 * stride] = u;
+      state[n + 1 * stride] = v;
+      state[n + 2 * stride] = 0;
+      state[n + 3 * stride] = p;
+      state[n + 4 * stride] = p / (rho * Rgas);
+    }
+  }
+}

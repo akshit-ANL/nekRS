@@ -7,6 +7,8 @@
 //   p_PRHO, p_PU, p_PV, p_PW, p_PP, p_PT, p_PGAMMA, p_PASPD, p_PH, p_PWMEAN, p_PY0
 //   p_Nvisc (= 4 + p_Nspec for p_Nspec > 1, else 4): BR1 gradient variables
 //   and viscous-flux rows
+//   p_bcWall, p_bcSymmetry, p_bcInflow, p_bcInflowPInt, p_bcOutflow,
+//   p_bcOutflowNeumann: boundary type codes (dgComp::bc), 0 = interior
 //
 // Conserved fields (stride offset): 0..2 rho*u, 3 rho*E, 4.. rho*Y_k.
 // Trace arrays (stride faceOffset): sk = e*p_NfacesNfp + f*p_Nfp + n,
@@ -206,6 +208,121 @@
   }
 }
 
+// Ghost state at boundary trace nodes, port of compbc.f (compbc_inv). Runs
+// after the face exchange, which leaves boundary nodes unpaired; writes
+// faceP = faceM + ghost in all p_Ntrace fields so every interface kernel
+// reads the ghost as the P state. The ghost keeps the interior gamma, as in
+// the Fortran, and rho E = rho h - p.
+//   bcData (stride faceOffset): u, v, w, p, T, Y_k (Y ignored for nspec = 1)
+@kernel void dgBoundaryState(const dlong Ntrace,
+                             const dlong faceOffset,
+                             @ restrict const int *bcType,
+                             @ restrict const dfloat *sgeo,
+                             @ restrict const dfloat *mw,
+                             @ restrict const dfloat *bi,
+                             @ restrict const dfloat *bcData,
+                             @ restrict const dfloat *faceM,
+                             @ restrict dfloat *faceP)
+{
+  for (dlong sk = 0; sk < Ntrace; ++sk; @tile(p_blockSize, @outer, @inner)) {
+    if (sk < Ntrace) {
+      const int type = bcType[sk];
+      if (type > 0) {
+#define trM(fld) faceM[sk + (p_Neq + (fld)) * faceOffset]
+        dfloat rho = trM(p_PRHO);
+        dfloat u = trM(p_PU);
+        dfloat v = trM(p_PV);
+        dfloat w = trM(p_PW);
+        dfloat p = trM(p_PP);
+        dfloat T = trM(p_PT);
+        dfloat h = trM(p_PH);
+        dfloat W = trM(p_PWMEAN);
+        const dfloat gamma = trM(p_PGAMMA);
+        dfloat Y[p_Nspec];
+        for (int k = 0; k < p_Nspec; k++) {
+          Y[k] = trM(p_PY0 + k);
+        }
+#undef trM
+
+        if (type == p_bcWall) {
+          // no-slip: the face average of u is zero
+          u = -u;
+          v = -v;
+          w = -w;
+        } else if (type == p_bcSymmetry) {
+          const dfloat nx = sgeo[sk * p_Nsgeo + p_NXID];
+          const dfloat ny = sgeo[sk * p_Nsgeo + p_NYID];
+          const dfloat nz = sgeo[sk * p_Nsgeo + p_NZID];
+          const dfloat un = u * nx + v * ny + w * nz;
+          u -= 2 * un * nx;
+          v -= 2 * un * ny;
+          w -= 2 * un * nz;
+        } else if (type == p_bcInflow || type == p_bcInflowPInt) {
+          u = bcData[sk + 0 * faceOffset];
+          v = bcData[sk + 1 * faceOffset];
+          w = bcData[sk + 2 * faceOffset];
+          if (type == p_bcInflow) {
+            p = bcData[sk + 3 * faceOffset];
+          }
+          T = bcData[sk + 4 * faceOffset];
+#if p_Nspec > 1
+          for (int k = 0; k < p_Nspec; k++) {
+            Y[k] = bcData[sk + (5 + k) * faceOffset];
+          }
+#else
+          Y[0] = 1;
+#endif
+          // EOS and internal energy, as in dgConserved
+          dfloat wminv = 0;
+          dfloat intE = 0;
+          for (int k = 0; k < p_Nspec; k++) {
+            wminv += Y[k] / mw[k];
+            dfloat uk = bi[k * (p_Npa + 1) + p_Npa];
+            for (int c = p_Npa - 1; c >= 0; c--) {
+              uk = uk * T + bi[k * (p_Npa + 1) + c];
+            }
+            intE += Y[k] * uk;
+          }
+          W = 1 / wminv;
+          rho = p * W / (p_Ru * T);
+          h = intE + 0.5 * (u * u + v * v + w * w) + p / rho;
+        } else if (type == p_bcOutflow) {
+          // user pressure, interior T, W, h and velocity
+          p = bcData[sk + 3 * faceOffset];
+          rho = p * W / (p_Ru * T);
+        }
+        // p_bcOutflowNeumann: ghost = interior
+
+        dfloat g[p_Ntrace];
+        g[0] = rho * u;
+        g[1] = rho * v;
+        g[2] = rho * w;
+        g[3] = rho * h - p;
+        for (int k = 0; k < p_Nspec; k++) {
+          g[4 + k] = rho * Y[k];
+        }
+        g[p_Neq + p_PRHO] = rho;
+        g[p_Neq + p_PU] = u;
+        g[p_Neq + p_PV] = v;
+        g[p_Neq + p_PW] = w;
+        g[p_Neq + p_PP] = p;
+        g[p_Neq + p_PT] = T;
+        g[p_Neq + p_PGAMMA] = gamma;
+        g[p_Neq + p_PASPD] = sqrt(gamma * p / rho);
+        g[p_Neq + p_PH] = h;
+        g[p_Neq + p_PWMEAN] = W;
+        for (int k = 0; k < p_Nspec; k++) {
+          g[p_Neq + p_PY0 + k] = Y[k];
+        }
+
+        for (int f = 0; f < p_Ntrace; f++) {
+          faceP[sk + f * faceOffset] = faceM[sk + f * faceOffset] + g[f];
+        }
+      }
+    }
+  }
+}
+
 // Pirozzoli KEP two-point flux (advect.f::getFlux_KEP) between node 1 and
 // node 2, contracted with the metric vector m = (mx, my, mz) of node 1 and
 // multiplied by c (= 2 D_il). Added to f.
@@ -251,7 +368,113 @@ void kepFluxAdd(const dfloat c,
   }
 }
 
-// Flux-differencing volume term, port of advect.f::advect_volInt (KEP only).
+// Logarithmic mean (ar - al)/ln(ar/al), advect.f::ecLog (Ismail & Roe 2009),
+// with the series expansion near al = ar. Returns 0 if either value is not
+// positive (a vanishing species), as the Fortran.
+dfloat ecLog(const dfloat al, const dfloat ar)
+{
+  if (al <= 0 || ar <= 0) {
+    return 0;
+  }
+  const dfloat f2 = (al * (al - 2 * ar) + ar * ar) / (al * (al + 2 * ar) + ar * ar);
+  if (f2 >= 1e-4) {
+    return (ar - al) / log(ar / al);
+  }
+  const dfloat f = (ar / al - 1) / (ar / al + 1);
+  const dfloat fsq = f * f;
+  return (ar + al) / (2 + fsq * (2.0 / 3.0 + fsq * (2.0 / 5.0 + fsq * (2.0 / 7.0))));
+}
+
+// The EC energy flux has temperature terms up to T^4 (fjT below), so
+// runcomp.f requires npa <= 5 with ifVolEC. The host checks the same; the
+// cap here only keeps the loop in bounds when EC is compiled but unused.
+#define p_NpaEC (p_Npa < 5 ? p_Npa : 5)
+
+// Gouasmi et al. (2020) multicomponent entropy-conservative two-point flux
+// (advect.f::getFlux_EC), contracted with m = (mx, my, mz) of node 1 and
+// multiplied by c (= 2 D_il). Added to f. {.} arithmetic, ln{.} log mean,
+// beta = 1/T, |u|^2 = u^2 + v^2 + w^2:
+//   rho Y_k: ln{rho Y_k} {u.m}
+//   rho u_d: {u_d} sum_k F_k + p^ m_d,  p^ = sum_k (Ru/W_k) {rho Y_k} / {beta}
+//   rho E:   sum_k q_k F_k + {u} F_rhou + {v} F_rhov + {w} F_rhow
+//            q_k = b_k0 + b_k1 / ln{beta} + sum_{c=2}^{npa} b_kc fjT[c-2] T1 T2
+//                  - {|u|^2}/2
+// with u_k(T) = sum_c b_kc T^c (bi) and fjT = {1, {T}, (2{T}^2 + {T^2})/3,
+// {T}{T^2}}. Perfect gas (bi = {0, cv}): q = cv / ln{beta} - {|u|^2}/2.
+// Node 2 mass fractions are read from P at id2.
+void ecFluxAdd(const dfloat c,
+               const dfloat mx,
+               const dfloat my,
+               const dfloat mz,
+               const dfloat rho1,
+               const dfloat u1,
+               const dfloat v1,
+               const dfloat w1,
+               const dfloat iT1,
+               const dfloat *Y1,
+               const dfloat rho2,
+               const dfloat u2,
+               const dfloat v2,
+               const dfloat w2,
+               const dfloat iT2,
+               const dfloat *P,
+               const dlong id2,
+               const dlong offset,
+               const dfloat *mw,
+               const dfloat *bi,
+               dfloat *f)
+{
+  const dfloat uA = 0.5 * (u1 + u2);
+  const dfloat vA = 0.5 * (v1 + v2);
+  const dfloat wA = 0.5 * (w1 + w2);
+  const dfloat unA = uA * mx + vA * my + wA * mz;
+  const dfloat keA = 0.5 * (u1 * u1 + v1 * v1 + w1 * w1 + u2 * u2 + v2 * v2 + w2 * w2);
+
+  const dfloat T1 = 1 / iT1;
+  const dfloat T2 = 1 / iT2;
+  const dfloat Tavg = 0.5 * (T1 + T2);
+  const dfloat Tsq = 0.5 * (T1 * T1 + T2 * T2);
+  const dfloat Tprod = T1 * T2;
+  dfloat fjT[4];
+  fjT[0] = 1;
+  fjT[1] = Tavg;
+  fjT[2] = (2.0 / 3.0) * Tavg * Tavg + (1.0 / 3.0) * Tsq;
+  fjT[3] = Tavg * Tsq;
+  const dfloat invLnBeta = 1 / ecLog(iT1, iT2);
+
+  dfloat fmass = 0; // sum_k F_k.m
+  dfloat phat = 0;
+  dfloat fE = 0;
+  for (int s = 0; s < p_Nspec; s++) {
+    const dfloat r1 = rho1 * Y1[s];
+    const dfloat r2 = rho2 * P[id2 + (p_PY0 + s) * offset];
+    const dfloat Fs = c * ecLog(r1, r2) * unA;
+
+    const dfloat *b = bi + s * (p_Npa + 1);
+    dfloat sum1 = 0;
+    for (int q = 2; q <= p_NpaEC; q++) {
+      sum1 += b[q] * fjT[q - 2] * Tprod;
+    }
+    const dfloat qq = b[0] + b[1] * invLnBeta + sum1 - 0.5 * keA;
+
+    f[4 + s] += Fs;
+    fmass += Fs;
+    fE += qq * Fs;
+    phat += (p_Ru / mw[s]) * 0.5 * (r1 + r2);
+  }
+  const dfloat cp = c * phat / (0.5 * (iT1 + iT2));
+
+  const dfloat fu = uA * fmass + cp * mx;
+  const dfloat fv = vA * fmass + cp * my;
+  const dfloat fw = wA * fmass + cp * mz;
+  f[0] += fu;
+  f[1] += fv;
+  f[2] += fw;
+  f[3] += fE + uA * fu + vA * fv + wA * fw;
+}
+
+// Flux-differencing volume term, port of advect.f::advect_volInt.
+// volumeFlux selects the two-point flux: 0 KEP (kepFluxAdd), 1 EC (ecFluxAdd).
 // Fortran, per node (i,j,k):
 //   rkRHS = sum_l 2 D(i,l) F#((i,j,k),(l,j,k)).(rx,ry,rz)
 //         + sum_l 2 D(j,l) F#((i,j,k),(i,l,k)).(sx,sy,sz)
@@ -260,13 +483,17 @@ void kepFluxAdd(const dfloat c,
 // those of node (i,j,k), not averaged, as in the Fortran.
 // rkRHS is -dU/dt, so rhs = -rkRHS. This kernel sets rhs; the surface lift
 // adds to it afterwards.
-// Shared memory: 6 Nq^3 + Nq^2 dfloats (24.6 kB at N = 7). Mass fractions of
-// the partner node are read from global memory to keep this independent of
-// nspec.
+// Shared memory: 6 Nq^3 + Nq^2 dfloats (24.6 kB at N = 7). The fifth and
+// sixth node arrays hold (p, H) for KEP and (1/T, unused) for EC. Mass
+// fractions of the partner node are read from global memory to keep this
+// independent of nspec.
 @kernel void dgVolumeRhsHex3D(const dlong Nelements,
                               const dlong offset,
+                              const int volumeFlux,
                               @ restrict const dfloat *vgeo,
                               @ restrict const dfloat *D,
+                              @ restrict const dfloat *mw,
+                              @ restrict const dfloat *bi,
                               @ restrict const dfloat *P,
                               @ restrict dfloat *rhs)
 {
@@ -276,8 +503,8 @@ void kepFluxAdd(const dfloat c,
     @shared dfloat s_u[p_Nq][p_Nq][p_Nq];
     @shared dfloat s_v[p_Nq][p_Nq][p_Nq];
     @shared dfloat s_w[p_Nq][p_Nq][p_Nq];
-    @shared dfloat s_p[p_Nq][p_Nq][p_Nq];
-    @shared dfloat s_H[p_Nq][p_Nq][p_Nq];
+    @shared dfloat s_p[p_Nq][p_Nq][p_Nq]; // KEP p, EC 1/T
+    @shared dfloat s_H[p_Nq][p_Nq][p_Nq]; // KEP H
 
     for (int j = 0; j < p_Nq; ++j; @inner(1)) {
       for (int i = 0; i < p_Nq; ++i; @inner(0)) {
@@ -288,8 +515,12 @@ void kepFluxAdd(const dfloat c,
           s_u[k][j][i] = P[id + p_PU * offset];
           s_v[k][j][i] = P[id + p_PV * offset];
           s_w[k][j][i] = P[id + p_PW * offset];
-          s_p[k][j][i] = P[id + p_PP * offset];
-          s_H[k][j][i] = P[id + p_PH * offset];
+          if (volumeFlux) {
+            s_p[k][j][i] = 1 / P[id + p_PT * offset];
+          } else {
+            s_p[k][j][i] = P[id + p_PP * offset];
+            s_H[k][j][i] = P[id + p_PH * offset];
+          }
         }
       }
     }
@@ -327,29 +558,57 @@ void kepFluxAdd(const dfloat c,
             f[q] = 0;
           }
 
-          // r direction, partner (l,j,k)
-          for (int l = 0; l < p_Nq; ++l) {
-            const dlong id2 = e * p_Np + k * p_Nfp + j * p_Nq + l;
-            kepFluxAdd(2 * s_D[i][l], rx, ry, rz,
-                       rho1, u1, v1, w1, p1, H1, Y1,
-                       s_rho[k][j][l], s_u[k][j][l], s_v[k][j][l], s_w[k][j][l], s_p[k][j][l], s_H[k][j][l],
-                       P, id2, offset, f);
-          }
-          // s direction, partner (i,l,k)
-          for (int l = 0; l < p_Nq; ++l) {
-            const dlong id2 = e * p_Np + k * p_Nfp + l * p_Nq + i;
-            kepFluxAdd(2 * s_D[j][l], sx, sy, sz,
-                       rho1, u1, v1, w1, p1, H1, Y1,
-                       s_rho[k][l][i], s_u[k][l][i], s_v[k][l][i], s_w[k][l][i], s_p[k][l][i], s_H[k][l][i],
-                       P, id2, offset, f);
-          }
-          // t direction, partner (i,j,l)
-          for (int l = 0; l < p_Nq; ++l) {
-            const dlong id2 = e * p_Np + l * p_Nfp + j * p_Nq + i;
-            kepFluxAdd(2 * s_D[k][l], tx, ty, tz,
-                       rho1, u1, v1, w1, p1, H1, Y1,
-                       s_rho[l][j][i], s_u[l][j][i], s_v[l][j][i], s_w[l][j][i], s_p[l][j][i], s_H[l][j][i],
-                       P, id2, offset, f);
+          if (volumeFlux) {
+            const dfloat iT1 = p1; // s_p holds 1/T for EC
+            // r direction, partner (l,j,k)
+            for (int l = 0; l < p_Nq; ++l) {
+              const dlong id2 = e * p_Np + k * p_Nfp + j * p_Nq + l;
+              ecFluxAdd(2 * s_D[i][l], rx, ry, rz,
+                        rho1, u1, v1, w1, iT1, Y1,
+                        s_rho[k][j][l], s_u[k][j][l], s_v[k][j][l], s_w[k][j][l], s_p[k][j][l],
+                        P, id2, offset, mw, bi, f);
+            }
+            // s direction, partner (i,l,k)
+            for (int l = 0; l < p_Nq; ++l) {
+              const dlong id2 = e * p_Np + k * p_Nfp + l * p_Nq + i;
+              ecFluxAdd(2 * s_D[j][l], sx, sy, sz,
+                        rho1, u1, v1, w1, iT1, Y1,
+                        s_rho[k][l][i], s_u[k][l][i], s_v[k][l][i], s_w[k][l][i], s_p[k][l][i],
+                        P, id2, offset, mw, bi, f);
+            }
+            // t direction, partner (i,j,l)
+            for (int l = 0; l < p_Nq; ++l) {
+              const dlong id2 = e * p_Np + l * p_Nfp + j * p_Nq + i;
+              ecFluxAdd(2 * s_D[k][l], tx, ty, tz,
+                        rho1, u1, v1, w1, iT1, Y1,
+                        s_rho[l][j][i], s_u[l][j][i], s_v[l][j][i], s_w[l][j][i], s_p[l][j][i],
+                        P, id2, offset, mw, bi, f);
+            }
+          } else {
+            // r direction, partner (l,j,k)
+            for (int l = 0; l < p_Nq; ++l) {
+              const dlong id2 = e * p_Np + k * p_Nfp + j * p_Nq + l;
+              kepFluxAdd(2 * s_D[i][l], rx, ry, rz,
+                         rho1, u1, v1, w1, p1, H1, Y1,
+                         s_rho[k][j][l], s_u[k][j][l], s_v[k][j][l], s_w[k][j][l], s_p[k][j][l], s_H[k][j][l],
+                         P, id2, offset, f);
+            }
+            // s direction, partner (i,l,k)
+            for (int l = 0; l < p_Nq; ++l) {
+              const dlong id2 = e * p_Np + k * p_Nfp + l * p_Nq + i;
+              kepFluxAdd(2 * s_D[j][l], sx, sy, sz,
+                         rho1, u1, v1, w1, p1, H1, Y1,
+                         s_rho[k][l][i], s_u[k][l][i], s_v[k][l][i], s_w[k][l][i], s_p[k][l][i], s_H[k][l][i],
+                         P, id2, offset, f);
+            }
+            // t direction, partner (i,j,l)
+            for (int l = 0; l < p_Nq; ++l) {
+              const dlong id2 = e * p_Np + l * p_Nfp + j * p_Nq + i;
+              kepFluxAdd(2 * s_D[k][l], tx, ty, tz,
+                         rho1, u1, v1, w1, p1, H1, Y1,
+                         s_rho[l][j][i], s_u[l][j][i], s_v[l][j][i], s_w[l][j][i], s_p[l][j][i], s_H[l][j][i],
+                         P, id2, offset, f);
+            }
           }
 
           for (int q = 0; q < p_Neq; q++) {
@@ -486,7 +745,7 @@ void fluxHLLC(const dfloat sL,
 // (solver 0, LLF) and riemann.f::advect_interface_riemann (1 HLL, 2 HLLC,
 // 3 HLLC blended into HLL). Same numbering as CompNek5000 userparam05.
 // M = own face state, P = neighbour = faceP - faceM (faceP holds M + P after
-// the gs-add). Interior faces only: setup refuses meshes with boundary faces.
+// the gs-add; at boundary nodes dgBoundaryState has set faceP = M + ghost).
 // Writes the lifted contribution with the nekRS sign,
 //   faceFlux = -(F* - F(U_M)).n * sJ w_face / (J w_vol),
 // which the Fortran adds as +(F* - F_M).n area/bm1 to rkRHS (= -dU/dt).
@@ -1020,6 +1279,36 @@ void br1GradLift(const dlong sk,
         vfaceM[sk + q * faceOffset] = vflux[idM + (3 * q + 0) * offset] * nx +
                                       vflux[idM + (3 * q + 1) * offset] * ny +
                                       vflux[idM + (3 * q + 2) * offset] * nz;
+      }
+    }
+  }
+}
+
+// BR1 viscous flux at boundary trace nodes (unpaired by the exchange), in
+// terms of br1DivFace below, which returns (vfaceM - vfaceP/2) sJ w/(J w):
+//   momentum rows               vfaceP = 0          -> interior F.n
+//   energy/species, wall, sym   vfaceP = 2 vfaceM   -> zero flux (adiabatic,
+//                                                      impermeable)
+//   energy/species, in/outflow  vfaceP = 0          -> interior F.n
+// The velocity and temperature gradients already include the ghost state
+// through the BR1 gradient lift.
+@kernel void dgViscBoundary(const dlong Ntrace,
+                            const dlong faceOffset,
+                            @ restrict const int *bcType,
+                            @ restrict const dfloat *vfaceM,
+                            @ restrict dfloat *vfaceP)
+{
+  for (dlong sk = 0; sk < Ntrace; ++sk; @tile(p_blockSize, @outer, @inner)) {
+    if (sk < Ntrace) {
+      const int type = bcType[sk];
+      if (type > 0) {
+        const int noFlux = (type == p_bcWall || type == p_bcSymmetry);
+        for (int q = 0; q < 3; q++) {
+          vfaceP[sk + q * faceOffset] = 0;
+        }
+        for (int q = 3; q < p_Nvisc; q++) {
+          vfaceP[sk + q * faceOffset] = noFlux ? 2 * vfaceM[sk + q * faceOffset] : 0;
+        }
       }
     }
   }

@@ -1,0 +1,114 @@
+// Double Mach reflection (Woodward & Colella 1984) with the dgComp plugin,
+// nekRS port of CompNek5000 dg_examples/dmr2d on a one-element-thick slab.
+//
+// Single-component perfect gas, nondimensional: pre-shock rho0 = gamma,
+// p0 = 1, u = 0 (a0 = 1). The shock Mach number is [CASEDATA] mach. The
+// initial condition and the inflow boundary data are the exact moving-shock
+// state (dmrState in dgCompDMR3D.oudf); boundary ids come from
+// dgCompDMR3D.usr.
+
+#include <cmath>
+
+#include "dgComp.hpp"
+
+// [CASEDATA] and [DGCOMP], read in UDF_Setup0
+static dfloat mach = 10;       // shock Mach number Ms
+static dfloat gammaGas = 1.4;  // [DGCOMP] gamma
+static dfloat Rgas = 287.0;    // [DGCOMP] gasConstant (plugin default if not set)
+
+#ifdef __okl__
+#include "dgCompDMR3D.oudf"
+#endif
+
+void UDF_Setup0(MPI_Comm comm, setupAide &options)
+{
+  platform->par->extract("casedata", "mach", mach);
+  platform->par->extract("dgcomp", "gamma", gammaGas);
+  platform->par->extract("dgcomp", "gasconstant", Rgas);
+}
+
+void UDF_Setup()
+{
+  auto mesh = nrs->meshV;
+
+  nekrsCheck(!(mach > 1), platform->comm.mpiComm(), EXIT_FAILURE, "[CASEDATA] mach must be > 1 (got %g)\n", mach);
+
+  dgComp::setup();
+
+  nekrsCheck(!dgComp::perfectGas(),
+             platform->comm.mpiComm(),
+             EXIT_FAILURE,
+             "%s\n",
+             "dgCompDMR3D: needs [DGCOMP] thermo = perfectGas");
+
+  if (platform->comm.mpiRank() == 0) {
+    const dfloat M2 = mach * mach;
+    const dfloat rho1 = gammaGas * (gammaGas + 1) * M2 / ((gammaGas - 1) * M2 + 2);
+    const dfloat p1 = 1 + 2 * gammaGas / (gammaGas + 1) * (M2 - 1);
+    const dfloat u1 = mach * (1 - gammaGas / rho1);
+    std::cout << "dgCompDMR3D: Ms = " << mach << ", gamma = " << gammaGas << ", R = " << Rgas << "\n"
+              << "  pre-shock  rho = " << gammaGas << "  p = 1  u = 0\n"
+              << "  post-shock rho = " << rho1 << "  p = " << p1 << "  |u| = " << u1 << std::endl;
+  }
+
+  if (platform->options.getArgs("RESTART FILE NAME").empty()) {
+    const auto offset = nrs->fieldOffset;
+
+    // u, v, w, p, T on the volume nodes at t = 0
+    auto o_state = platform->deviceMemoryPool.reserve<dfloat>(5 * offset);
+    dmrState(mesh->Nlocal, offset, static_cast<dfloat>(0), mach, gammaGas, Rgas, mesh->o_x, mesh->o_y, o_state);
+    std::vector<dfloat> state(5 * offset, 0.0);
+    o_state.copyTo(state.data(), state.size());
+
+    const std::vector<dfloat> vel(state.begin(), state.begin() + 3 * offset);
+    const std::vector<dfloat> p(state.begin() + 3 * offset, state.begin() + 4 * offset);
+    const std::vector<dfloat> T(state.begin() + 4 * offset, state.begin() + 5 * offset);
+
+    dgComp::setSolution(dgComp::conservedFromPrimitives(vel, p, T));
+  } else {
+    // TODO(M1): restart from rho, u, p, T in the checkpoint
+    nekrsAbort(platform->comm.mpiComm(), EXIT_FAILURE, "%s\n", "dgCompDMR3D: restart is not implemented yet");
+  }
+
+  // Inflow data (left, top, bottom x < 1/6): the exact state at the stage
+  // time, so the top boundary follows the moving shock. Outflow is Neumann
+  // and the wall is a symmetry face, neither reads the data.
+  dgComp::setBoundaryData([](double time, occa::memory o_bcData) {
+    const auto stride = dgComp::faceStride();
+    auto o_xyz = dgComp::o_faceCoords();
+    dmrState(dgComp::Ntrace(),
+             stride,
+             static_cast<dfloat>(time),
+             mach,
+             gammaGas,
+             Rgas,
+             o_xyz.slice(0 * stride),
+             o_xyz.slice(1 * stride),
+             o_bcData);
+  });
+
+  dgComp::addCheckpointFields();
+
+  const auto lambda = dgComp::maxWaveSpeed();
+  if (platform->comm.mpiRank() == 0) {
+    std::cout << "dgCompDMR3D: max(|u| + a) = " << lambda << std::endl;
+  }
+}
+
+void UDF_ExecuteStep(double time, int tstep)
+{
+  if (tstep == 0) {
+    return;
+  }
+
+  // time is the end of the step nekRS just took
+  const dfloat dt = nrs->dt[0];
+  dgComp::step(time - dt, dt);
+
+  if (tstep % 100 == 0) {
+    const auto lambda = dgComp::maxWaveSpeed();
+    if (platform->comm.mpiRank() == 0) {
+      std::cout << "dgCompDMR3D: step " << tstep << "  max(|u| + a) = " << lambda << std::endl;
+    }
+  }
+}

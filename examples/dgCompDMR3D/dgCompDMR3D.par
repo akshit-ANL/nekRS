@@ -1,0 +1,41 @@
+# Double Mach reflection on a one-element-thick slab, single-component
+# perfect gas, DGSEM plugin. nekRS port of CompNek5000 dg_examples/dmr2d
+# (see README.md). Nondimensional: rho0 = gamma, p0 = 1, R = 1.
+userSections = DGCOMP, CASEDATA
+
+[GENERAL]
+polynomialOrder = 3        # dmr2d lx1 = 4
+dt = 5e-5                  # dmr2d base.par
+stopAt = endTime
+endTime = 0.2
+
+checkpointControl = simulationTime
+checkpointInterval = 0.02  # dmr2d writeInterval
+
+[FLUID VELOCITY]
+solver = none              # dgComp owns the state; nekRS only writes checkpoints
+boundaryTypeMap = none, none, none   # one per boundary id; dgComp uses [DGCOMP] boundaryTypeMap
+rho = 1.0                  # unused with solver = none
+viscosity = 1.0            # unused with solver = none
+
+[DGCOMP]
+thermo = perfectGas
+gamma = 1.4
+gasConstant = 1.0          # nondimensional, T = p/rho
+riemannSolver = hll        # dmr2d baseline is llf (userparam05 = 0)
+volumeFlux = ec            # dmr2d baseline is kep (ifVolEC = .false.)
+viscous = no
+# boundary ids from dgCompDMR3D.usr:
+#   1 left, top, bottom x < 1/6   2 bottom x > 1/6 (wall), z faces   3 right
+boundaryTypeMap = inflow, symmetry, outflowNeumann
+reacting = no
+splitChemistry = no
+clip = no
+positivityLimiter = no     # dmr2d uses .true.; not ported yet
+artificialViscosity = no   # dmr2d uses .true.; not ported yet
+fullInterfaceLLF = no
+
+# case inputs, read by dgCompDMR3D.udf (not by the plugin)
+[CASEDATA]
+mach = 10                  # Woodward & Colella. Without AV and the positivity
+                           # limiter Mach 10 is expected to fail; try mach = 2 first

@@ -12,11 +12,11 @@
 #include "dgComp.hpp"
 
 // Status (M2): primitives (perfect gas, or NASA mixture with Newton for T),
-// trace gather and face exchange, KEP flux-differencing volume term, LLF /
-// HLL / HLLC / blended interface flux, BR1 viscous terms with constant or
-// Cantera-fit (mixture-averaged) transport, SSPRK3 and the wave-speed
-// reduction. Not yet: EC volume flux, boundary conditions, chemistry,
-// positivity limiter, artificial viscosity.
+// trace gather and face exchange, KEP or EC flux-differencing volume term,
+// LLF / HLL / HLLC / blended interface flux, BR1 viscous terms with constant
+// or Cantera-fit (mixture-averaged) transport, SSPRK3 and the wave-speed
+// reduction, boundary conditions (compbc.f types, inviscid and BR1).
+// Not yet: chemistry, positivity limiter, artificial viscosity.
 // See doc/dg/ROADMAP.md.
 
 namespace
@@ -91,6 +91,15 @@ occa::memory o_mw;
 
 oogs_t *gshFace = nullptr;
 
+// boundary conditions (compbc.f), per trace node
+dlong nTraceNodes = 0;   // Nelements*Nfaces*Nfp
+bool hasBoundary = false; // any boundary face on any rank
+occa::memory o_bcType;    // dgComp::bc code, int, nTraceNodes
+occa::memory o_xyzFace;   // x, y, z of the trace nodes, 3 fields of faceOffset
+occa::memory o_bcData;    // u, v, w, p, T, Y_k from the case, (5 + nspec) fields
+dgComp::boundaryDataFunc bcDataFunc;
+bool bcChecked = false;
+
 // viscous terms (allocated only with viscous = yes)
 occa::memory o_trans;  // mu, lambda, rho D_k: (2 + nspec) fields
 occa::memory o_grad;   // BR1 gradients, 3*nVisc fields, row 3g+d
@@ -115,6 +124,8 @@ occa::kernel viscGradKernel;
 occa::kernel viscFluxKernel;
 occa::kernel viscTraceGatherKernel;
 occa::kernel viscDivKernel;
+occa::kernel boundaryStateKernel;
+occa::kernel viscBoundaryKernel;
 
 bool buildKernelCalled = false;
 bool setupCalled = false;
@@ -239,6 +250,78 @@ std::vector<std::string> speciesNamesFromPar()
   return names;
 }
 
+const char *bcName(int type)
+{
+  switch (type) {
+  case dgComp::bc::WALL:
+    return "wall";
+  case dgComp::bc::SYMMETRY:
+    return "symmetry";
+  case dgComp::bc::INFLOW:
+    return "inflow";
+  case dgComp::bc::INFLOW_PINT:
+    return "inflowPInterior";
+  case dgComp::bc::OUTFLOW:
+    return "outflow";
+  case dgComp::bc::OUTFLOW_NEUMANN:
+    return "outflowNeumann";
+  default:
+    return "none";
+  }
+}
+
+// [DGCOMP] boundaryTypeMap, one entry per boundary id 1..Nbid (comma or space
+// separated, already lower-cased by the par reader). CompNek5000 cbc names
+// are accepted as aliases.
+std::vector<int> boundaryTypeMapFromPar(int Nbid)
+{
+  std::vector<int> map;
+  std::string val;
+  if (!platform->par->extract("dgcomp", "boundarytypemap", val)) {
+    nekrsCheck(Nbid > 0,
+               platform->comm.mpiComm(),
+               EXIT_FAILURE,
+               "dgComp: mesh has %d boundary ids but [DGCOMP] boundaryTypeMap is missing\n",
+               Nbid);
+    return map;
+  }
+
+  const std::vector<std::pair<std::vector<std::string>, int>> names = {
+      {{"wall", "w"}, dgComp::bc::WALL},
+      {{"symmetry", "slipwall", "sym"}, dgComp::bc::SYMMETRY},
+      {{"inflow", "v"}, dgComp::bc::INFLOW},
+      {{"inflowpinterior", "vvv"}, dgComp::bc::INFLOW_PINT},
+      {{"outflow", "o"}, dgComp::bc::OUTFLOW},
+      {{"outflowneumann", "on"}, dgComp::bc::OUTFLOW_NEUMANN},
+  };
+
+  std::replace(val.begin(), val.end(), ',', ' ');
+  std::istringstream ss(val);
+  for (std::string s; ss >> s;) {
+    int type = dgComp::bc::NONE;
+    for (const auto &[aliases, t] : names) {
+      if (std::find(aliases.begin(), aliases.end(), s) != aliases.end()) {
+        type = t;
+      }
+    }
+    nekrsCheck(type == dgComp::bc::NONE,
+               platform->comm.mpiComm(),
+               EXIT_FAILURE,
+               "[DGCOMP] boundaryTypeMap: unknown type %s (wall | symmetry | inflow | inflowPInterior | "
+               "outflow | outflowNeumann)\n",
+               s.c_str());
+    map.push_back(type);
+  }
+
+  nekrsCheck(static_cast<int>(map.size()) != Nbid,
+             platform->comm.mpiComm(),
+             EXIT_FAILURE,
+             "[DGCOMP] boundaryTypeMap has %zu entries, the mesh has %d boundary ids\n",
+             map.size(),
+             Nbid);
+  return map;
+}
+
 std::vector<dfloat> readList(const std::string &fileName, size_t n)
 {
   std::ifstream f(fileName);
@@ -359,6 +442,22 @@ void evaluateTransport()
                   o_trans);
 }
 
+// global trace-node count per dgComp::bc type, filled in setupImpl
+hlong bcNodeCount[7] = {0, 0, 0, 0, 0, 0, 0};
+
+// First RHS: inflow/outflow nodes need a setBoundaryData callback.
+void checkBoundaryData()
+{
+  using namespace dgComp;
+  const hlong needData = bcNodeCount[bc::INFLOW] + bcNodeCount[bc::INFLOW_PINT] + bcNodeCount[bc::OUTFLOW];
+  nekrsCheck(needData > 0 && !bcDataFunc,
+             platform->comm.mpiComm(),
+             EXIT_FAILURE,
+             "dgComp: %lld inflow/outflow trace nodes but no dgComp::setBoundaryData callback\n",
+             static_cast<long long>(needData));
+  bcChecked = true;
+}
+
 // dU/dt = volume + surface terms (advect.f::advect, inviscid part).
 // Assumes o_primv is current for o_Ucons.
 void computeRhs(double time)
@@ -367,13 +466,33 @@ void computeRhs(double time)
   o_faceP.copyFrom(o_faceM, nTrace * faceOffset);
   oogs::startFinish(o_faceP, nTrace, faceOffset, ogsDfloat, ogsAdd, gshFace);
 
-  // KEP flux differencing (advect_volInt); sets o_rhs
-  volumeRhsKernel(mesh->Nelements, fieldOffset, mesh->o_vgeo, mesh->o_D, o_primv, o_rhs);
+  // Boundary faces are not paired by the exchange; give them M + ghost
+  // (compbc.f) in every trace field, so the interface flux and the BR1
+  // gradient lift below see the ghost as the P state.
+  if (hasBoundary) {
+    if (!bcChecked) {
+      checkBoundaryData();
+    }
+    if (bcDataFunc) {
+      bcDataFunc(time, o_bcData);
+    }
+    boundaryStateKernel(nTraceNodes, faceOffset, o_bcType, mesh->o_sgeo, o_mw, o_bi, o_bcData, o_faceM, o_faceP);
+  }
 
-  // interface flux (advect_interface / advect_interface_riemann), interior
-  // faces only, then lift into o_rhs
-  const dlong Ntr = mesh->Nelements * mesh->Nfaces * mesh->Nfp;
-  surfaceFluxKernel(Ntr,
+  // KEP or EC flux differencing (advect_volInt); sets o_rhs
+  volumeRhsKernel(mesh->Nelements,
+                  fieldOffset,
+                  opt.volumeFlux,
+                  mesh->o_vgeo,
+                  mesh->o_D,
+                  o_mw,
+                  o_bi,
+                  o_primv,
+                  o_rhs);
+
+  // interface flux (advect_interface / advect_interface_riemann) on every
+  // face, boundary faces against the ghost state, then lift into o_rhs
+  surfaceFluxKernel(nTraceNodes,
                     faceOffset,
                     opt.riemannSolver,
                     static_cast<int>(opt.fullInterfaceLLF),
@@ -410,6 +529,10 @@ void computeRhs(double time)
     viscTraceGatherKernel(mesh->Nelements, fieldOffset, faceOffset, mesh->o_vmapM, mesh->o_sgeo, o_vflux, o_vfaceM);
     o_vfaceP.copyFrom(o_vfaceM, nVisc * faceOffset);
     oogs::startFinish(o_vfaceP, nVisc, faceOffset, ogsDfloat, ogsAdd, gshVisc);
+    if (hasBoundary) {
+      // interior flux for momentum, zero or interior flux for energy/species
+      viscBoundaryKernel(nTraceNodes, faceOffset, o_bcType, o_vfaceM, o_vfaceP);
+    }
 
     // weak divergence (divQ_weak), added to o_rhs
     for (int q = 0; q < nVisc; q++) {
@@ -511,6 +634,13 @@ void dgComp::buildKernel(occa::properties kernelInfo)
   kernelInfo["defines/p_PWMEAN"] = prim::WMEAN;
   kernelInfo["defines/p_PY0"] = prim::Y0;
 
+  kernelInfo["defines/p_bcWall"] = bc::WALL;
+  kernelInfo["defines/p_bcSymmetry"] = bc::SYMMETRY;
+  kernelInfo["defines/p_bcInflow"] = bc::INFLOW;
+  kernelInfo["defines/p_bcInflowPInt"] = bc::INFLOW_PINT;
+  kernelInfo["defines/p_bcOutflow"] = bc::OUTFLOW;
+  kernelInfo["defines/p_bcOutflowNeumann"] = bc::OUTFLOW_NEUMANN;
+
   auto buildKernel = [&kernelInfo](const std::string &kernelName) {
     const auto path = getenv("NEKRS_KERNEL_DIR") + std::string("/app/nrs/plugins/");
     const auto fileName = path + "dgComp.okl";
@@ -537,6 +667,8 @@ void dgComp::buildKernel(occa::properties kernelInfo)
   viscFluxKernel = buildKernel("dgViscFlux");
   viscTraceGatherKernel = buildKernel("dgViscTraceGather");
   viscDivKernel = buildKernel("dgViscDivHex3D");
+  boundaryStateKernel = buildKernel("dgBoundaryState");
+  viscBoundaryKernel = buildKernel("dgViscBoundary");
 }
 
 void dgComp::setup()
@@ -589,32 +721,69 @@ void setupImpl(const dgComp::thermo_t &th)
              EXIT_FAILURE,
              "%s\n",
              "dgComp: chemistry, positivity limiter and AV are not implemented yet; see doc/dg/ROADMAP.md");
-  nekrsCheck(opt.volumeFlux != 0,
+  // EC energy flux has T terms up to fjT(4) (runcomp.f: npa <= 5 with ifVolEC)
+  nekrsCheck(opt.volumeFlux == 1 && npa > 5,
              platform->comm.mpiComm(),
              EXIT_FAILURE,
-             "%s\n",
-             "dgComp: volumeFlux = ec is not implemented yet, use kep");
-  // No boundary states yet: the interface kernels (inviscid and BR1) treat
-  // every face as an interior (or periodic) one.
-  {
-    int nBoundaryFaces = 0;
-    for (dlong f = 0; f < mesh->Nelements * mesh->Nfaces; f++) {
-      if (mesh->EToB[f] > 0) {
-        nBoundaryFaces++;
-      }
-    }
-    MPI_Allreduce(MPI_IN_PLACE, &nBoundaryFaces, 1, MPI_INT, MPI_SUM, platform->comm.mpiComm());
-    nekrsCheck(nBoundaryFaces > 0,
-               platform->comm.mpiComm(),
-               EXIT_FAILURE,
-               "dgComp: mesh has %d boundary faces, but boundary conditions are not implemented yet "
-               "(fully periodic meshes only)\n",
-               nBoundaryFaces);
-  }
-
+             "dgComp: volumeFlux = ec needs npa <= 5 (npa = %d)\n",
+             npa);
   // trace layout: e*Nfaces*Nfp + f*Nfp + n, nTrace fields
   const dlong Ntr = mesh->Nelements * mesh->Nfaces * mesh->Nfp;
+  nTraceNodes = Ntr;
   faceOffset = alignStride<dfloat>(Ntr);
+
+  // Boundary types per trace node from the boundary id of each face
+  // (EToB: -1 interior/periodic, else 1..Nbid) and [DGCOMP] boundaryTypeMap.
+  std::vector<int> bcMap = boundaryTypeMapFromPar(mesh->Nbid);
+  {
+    std::vector<int> bcType(Ntr, dgComp::bc::NONE);
+    for (dlong e = 0; e < mesh->Nelements; e++) {
+      for (int f = 0; f < mesh->Nfaces; f++) {
+        const int bID = mesh->EToB[f + e * mesh->Nfaces];
+        if (bID <= 0) {
+          continue;
+        }
+        nekrsCheck(bID > static_cast<int>(bcMap.size()),
+                   MPI_COMM_SELF,
+                   EXIT_FAILURE,
+                   "dgComp: boundary id %d has no entry in [DGCOMP] boundaryTypeMap\n",
+                   bID);
+        for (int n = 0; n < mesh->Nfp; n++) {
+          bcType[(e * mesh->Nfaces + f) * mesh->Nfp + n] = bcMap[bID - 1];
+        }
+      }
+    }
+    for (auto &c : bcNodeCount) {
+      c = 0;
+    }
+    for (const auto t : bcType) {
+      bcNodeCount[t]++;
+    }
+    MPI_Allreduce(MPI_IN_PLACE, bcNodeCount, 7, MPI_HLONG, MPI_SUM, platform->comm.mpiComm());
+    hlong nBoundaryNodes = 0;
+    for (int t = 1; t < 7; t++) {
+      nBoundaryNodes += bcNodeCount[t];
+    }
+    hasBoundary = nBoundaryNodes > 0;
+
+    o_bcType = platform->device.malloc<int>(Ntr);
+    o_bcType.copyFrom(bcType.data(), Ntr);
+
+    // trace-node coordinates for the case's setBoundaryData kernel
+    auto [x, y, z] = mesh->xyzHost();
+    std::vector<dfloat> xyz(3 * faceOffset, 0.0);
+    for (dlong sk = 0; sk < Ntr; sk++) {
+      const dlong id = mesh->vmapM[sk];
+      xyz[sk + 0 * faceOffset] = x[id];
+      xyz[sk + 1 * faceOffset] = y[id];
+      xyz[sk + 2 * faceOffset] = z[id];
+    }
+    o_xyzFace = platform->device.malloc<dfloat>(3 * faceOffset);
+    o_xyzFace.copyFrom(xyz.data(), 3 * faceOffset);
+
+    o_bcData = platform->device.malloc<dfloat>((5 + nspec) * faceOffset);
+    platform->linAlg->fill((5 + nspec) * faceOffset, 0.0, o_bcData);
+  }
 
   o_Ucons = platform->device.malloc<dfloat>(nEq * fieldOffset);
   o_U0 = platform->device.malloc<dfloat>(nEq * fieldOffset);
@@ -736,6 +905,29 @@ void setupImpl(const dgComp::thermo_t &th)
            opt.avCstar,
            opt.avCmax,
            opt.avP);
+    if (bcMap.empty()) {
+      printf("dgComp: no boundary ids (fully periodic)\n");
+    } else {
+      for (int b = 0; b < static_cast<int>(bcMap.size()); b++) {
+        printf("dgComp: boundary id %d -> %s\n", b + 1, bcName(bcMap[b]));
+      }
+      printf("dgComp: boundary trace nodes:");
+      for (int t = 1; t < 7; t++) {
+        printf(" %s=%lld", bcName(t), static_cast<long long>(bcNodeCount[t]));
+      }
+      printf("\n");
+    }
+  }
+  for (int b = 0; b < static_cast<int>(bcMap.size()); b++) {
+    // an id with no faces usually means a wrong boundaryID in usrdat2
+    hlong nb = 0;
+    for (dlong f = 0; f < mesh->Nelements * mesh->Nfaces; f++) {
+      nb += (mesh->EToB[f] == b + 1);
+    }
+    MPI_Allreduce(MPI_IN_PLACE, &nb, 1, MPI_HLONG, MPI_SUM, platform->comm.mpiComm());
+    if (nb == 0 && platform->comm.mpiRank() == 0) {
+      printf("dgComp: warning: boundary id %d (%s) has no faces\n", b + 1, bcName(bcMap[b]));
+    }
   }
 
   setupCalled = true;
@@ -920,6 +1112,34 @@ void dgComp::addCheckpointFields(const std::vector<std::string> &speciesNames)
     std::cout << "dgComp: checkpoint fields (" << (namedFields ? "adios" : "nek .fld")
               << "): velocity, pressure, temperature" << map.str() << std::endl;
   }
+}
+
+void dgComp::setBoundaryData(boundaryDataFunc f)
+{
+  checkReady("setBoundaryData");
+  bcDataFunc = f;
+}
+
+occa::memory dgComp::o_boundaryType()
+{
+  checkReady("o_boundaryType");
+  return o_bcType;
+}
+
+occa::memory dgComp::o_faceCoords()
+{
+  checkReady("o_faceCoords");
+  return o_xyzFace;
+}
+
+dlong dgComp::faceStride()
+{
+  return faceOffset;
+}
+
+dlong dgComp::Ntrace()
+{
+  return nTraceNodes;
 }
 
 int dgComp::Nspec()

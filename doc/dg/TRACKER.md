@@ -47,10 +47,13 @@ The inviscid solver (T-01 to T-19) builds and runs: the inviscid HLLC compHIT ru
 | T-30 | HIT statistics in `dgCompHIT.udf`: `stat.dat` (`calc_stat`), `stat_ref.dat` (`hit_ref_stat`), `cons.dat` (`check_cons`), same columns and formats as `base.usr`; `[CASEDATA]` mu0, statInterval, consInterval | M2 | done | - | fd08f499 | Re_lambda now uses <mu> from the solver when `viscous = yes` (T-51); `mu0` only for inviscid runs |
 | T-48 | `doc/dg/IMPLEMENTATION.md`: plugin layout, call flow, every `src/*.f` and `base.usr` routine mapped to its nekRS function or kernel with status | - | done | - | 6eb19e02 | Keep it updated with each port |
 | T-18 | KEP flux-differencing volume kernel (`advect_volInt`, `getFlux_KEP`): `dgVolumeRhsHex3D` | M1 | done | - | bd27067e | Shared-memory primitives, one thread per (i,j) column. EC split off to T-49. Matches CompNek5000 (B-05) |
-| T-19 | Inviscid surface flux and lift (`advect_interface`, `eval_lmf`, `riemann.f`): `dgSurfaceFluxHex3D` (LLF partial/full, HLL, HLLC, HLLC/HLL blend) and `dgSurfaceLiftHex3D` | M1 | done | - | bd27067e | `[DGCOMP] riemannSolver`, `blendSw0/blendSw1/blendSwRho`. Fully periodic meshes only: setup aborts on boundary faces until T-36. HLLC matches CompNek5000 (B-05) |
+| T-19 | Inviscid surface flux and lift (`advect_interface`, `eval_lmf`, `riemann.f`): `dgSurfaceFluxHex3D` (LLF partial/full, HLL, HLLC, HLLC/HLL blend) and `dgSurfaceLiftHex3D` | M1 | done | - | bd27067e | `[DGCOMP] riemannSolver`, `blendSw0/blendSw1/blendSwRho`. Boundary faces since T-36. HLLC matches CompNek5000 (B-05) |
 | T-31 | BR1 viscous terms (`liftGrad`, `divQ_weak`, `viscous.f` `eval_visc_U/EY`): `dgViscGradHex3D` (strong derivative plus central lift), `dgViscFlux` (tau, Fick + correction, u.tau + lambda grad T + sum h_k J_k), `dgViscTraceGather`, normal-flux oogs exchange, `dgViscDivHex3D` (weak divergence, central flux) | M2 | verified | - | fec26b12 | `[DGCOMP] viscous = yes`. Gradients of u, v, w, T and, for nspec > 1, X_k. Uses full metrics, unlike the Fortran `dgGrad_weak` (B-04). Viscous HLLC compHIT, dt = 1e-10, matches CompNek5000 `stat_ref.dat` to about 1e-7 relative (K/K0 3.5e-8, omega2 1.5e-7) over 4.5 tau0; urms ends at 58.74 m/s in both |
 | T-50 | Fit-based transport on the GPU: `dgTransport` kernel, Cantera `MixTransport` formulas (Wilke mu, averaged lambda, mixture-averaged D_k) from Cantera's own polynomial fits; `transport = constant` (mu, prandtl, lewis) alternative; `examples/dgCompHIT/exportTransport.py` writes `visc/cond/diff/mw.dat` and checks the formulas against Cantera | M2 | verified | - | fec26b12 | No Cantera at run time. Replaces T-32 and T-41 for transport. Verified through the T-31 compHIT comparison (single-species-pair air only; multi-species D_k not exercised yet) |
-| T-51 | `dgComp::computeTransport()` / `dgComp::viscous()`: transport at the end-of-step state (Fortran `eval_dependent_vars` after each step); `dgCompHIT.udf` Re_lambda from <mu>, as `base.usr` (`glsc2(bm1,vis1,n)/volvm1`) | M2 | done | - | - | Fixes the Re_lambda difference in the T-31 comparison (25.13 Fortran vs 26.54 nekRS with constant `mu0`). Not compiled yet |
+| T-51 | `dgComp::computeTransport()` / `dgComp::viscous()`: transport at the end-of-step state (Fortran `eval_dependent_vars` after each step); `dgCompHIT.udf` Re_lambda from <mu>, as `base.usr` (`glsc2(bm1,vis1,n)/volvm1`) | M2 | done | - | 30eacdaa | Fixes the Re_lambda difference in the T-31 comparison (25.13 Fortran vs 26.54 nekRS with constant `mu0`). Not compiled yet |
+| T-49 | EC volume flux (`getFlux_EC`, `ifVolEC`): `ecFluxAdd` in `dgVolumeRhsHex3D`, Gouasmi et al. (2020) multicomponent flux with the `logMean` series | M1 | done | - | - | `[DGCOMP] volumeFlux = ec`. Needs npa <= 5 (host check, as `runcomp.f`). Perfect gas uses bi = {0, cv}. Not compiled yet; T-23 tests it |
+| T-36 | Boundary conditions (`compbc.f`, keyed on EToB): `dgBoundaryState` (ghost state into faceP = faceM + ghost: wall, symmetry, inflow, inflowPInt, outflow, outflowNeumann) and `dgViscBoundary` (BR1 boundary flux: adiabatic, impermeable wall/symmetry); `[DGCOMP] boundaryTypeMap` per boundary id; `dgComp::setBoundaryData(fn(time, o_bcData))` called at every stage time, with `o_faceCoords()`, `faceStride()`, `Ntrace()`, `o_boundaryType()` | M3 | done | - | - | Removes the periodic-only abort of T-19. bcData: u, v, w, p, T, Y_k (stride `faceStride()`). Not compiled yet; first test is C-04 |
+| T-52 | `dgCompDMR3D` case (C-04): par, udf, `dgCompDMR3D.oudf` (`dmrState`: exact moving-shock IC and inflow data), `.usr` boundary ids, `input.box`, README | M3 | done | - | - | Case kernels go in a `.oudf` included under `#ifdef __okl__`. No AV or limiter yet, so start at `[CASEDATA] mach = 2`. Not built or run |
 
 ## 2. Pending (current: M0 and M1)
 
@@ -61,7 +64,6 @@ The inviscid solver (T-01 to T-19) builds and runs: the inviscid HLLC compHIT ru
 | T-15 | Separate `dg_dev` install on Aurora, run `examples/ethier` | M0 | todo | Prefix `$HOME/.local/nekrs-dg-aurora` |
 | T-16 | Module and env scripts per machine under `doc/dg/` | M0 | todo | |
 | T-17 | Compile `dgCompHIT`, run the M0 stub; the field should stay unchanged | M0 | todo | Also needs `hit_modes.dat`, `aa/h0/s0.dat` and the mesh copied in (`mw.dat` is in the example) |
-| T-49 | EC volume flux (`getFlux_EC`, `ifVolEC`) in `dgVolumeRhsHex3D` | M1 | todo | Setup aborts on `volumeFlux = ec` for now |
 | T-20 | CFL and adaptive dt (`compcfl.f`) | M1 | todo | |
 | T-21 | Restart from checkpoint (read rho, u, p, T, Y_k by name) | M1 | todo | The udf aborts on restart for now |
 | T-22 | Verification harness: CompNek5000 one-step dump plus compare script | M1 | todo | |
@@ -78,7 +80,6 @@ The inviscid solver (T-01 to T-19) builds and runs: the inviscid HLLC compHIT ru
 | T-33 | `ENABLE_CANTERA` / `CANTERA_DIR` in CMake, with stubs when Cantera is absent | M2 | todo | |
 | T-34 | Molar masses and thermo fits from Cantera instead of the `.dat` files | M2 | todo | |
 | T-35 | Validate compHIT, LLF and HLLC, against `stat_ref.dat` and Bielawski Fig. A.15 | M2 | wip | Viscous HLLC vs CompNek5000 done (T-31). Left: viscous LLF, a run at the production dt = 1.5e-10 to endTime 5e-7, and the Johnson/Bielawski overlay (`plot_hit_comparison.py --case`) |
-| T-36 | Boundary-condition kernel (`compbc.f`, keyed on EToB) | M3 | todo | |
 | T-37 | Zhang-Shu positivity limiter | M3 | todo | |
 | T-38 | Entropy viscosity (`eval_enmu`, `eval_enhe`) | M3 | todo | Uses avCstar, avCmax, avP |
 | T-39 | Strang-split chemistry (`integrate_chem`), host Cantera | M4 | todo | Uses dtChem |
@@ -95,7 +96,7 @@ The inviscid solver (T-01 to T-19) builds and runs: the inviscid HLLC compHIT ru
 | C-01 | `dgCompHIT` (Re_lambda=100, Mt=0.6) | Main 3D validation | `compHIT_direct_Re_lamda_100/LLF` | M1 (inviscid), M2 (full) | wip |
 | C-02 | `tgvComp` | Optional bring-up, analytic IC; `thermo = perfectGas` | CompNek5000 `tgvComp` | M1 | todo |
 | C-03 | Isentropic vortex | Convergence order; `thermo = perfectGas` | new | M1 | todo |
-| C-04 | `dmr2d`, extruded one element in z | Shocks, BCs, limiter | CompNek5000 `dmr2d` | M3 | todo |
+| C-04 | `dgCompDMR3D`: `dmr2d` on a slab one element thick | Shocks, BCs, limiter | CompNek5000 `dmr2d` | M3 | wip (case written, T-52; AV and limiter not ported) |
 | C-05 | `det2d`, extruded (H2, 10 species) | Reacting | CompNek5000 `det2d` | M4 | todo |
 | C-06 | HIT at 64^3 and 128^3 | Weak scaling | C-01 | M5 | todo |
 | C-07 | 3D detonation | End goal | new | M6 | todo |
