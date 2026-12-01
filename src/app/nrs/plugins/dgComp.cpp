@@ -3,6 +3,7 @@
 #include <cmath>
 #include <fstream>
 #include <iterator>
+#include <limits>
 #include <sstream>
 
 #include "nrs.hpp"
@@ -17,8 +18,9 @@
 // LLF / HLL / HLLC / blended interface flux, BR1 viscous terms with constant
 // or Cantera-fit (mixture-averaged) transport, SSPRK3 and the wave-speed
 // reduction, boundary conditions (compbc.f types, inviscid and BR1), and the
-// Zhang-Shu positivity limiter after each SSPRK3 stage (dgCompLimiter.okl).
-// Not yet: chemistry, artificial viscosity.
+// Zhang-Shu positivity limiter after each SSPRK3 stage (dgCompLimiter.okl),
+// and entropy-viscosity artificial viscosity (dgCompAV.okl).
+// Not yet: chemistry.
 // See doc/dg/ROADMAP.md.
 
 namespace
@@ -119,6 +121,20 @@ occa::memory o_condFit;
 occa::memory o_diffFit;
 oogs_t *gshVisc = nullptr;
 
+// entropy viscosity (allocated only with artificialViscosity = yes)
+occa::memory o_enhe;   // element size h (eval_enhe), Nelements
+occa::memory o_rhoS;   // rho*s at the current stage
+occa::memory o_rhoS1;  // rho*s at the start of this step (U^n)
+occa::memory o_rhoS2;  // rho*s at the start of the previous step
+occa::memory o_avDev;  // rho*s minus its element average
+occa::memory o_enmu;   // entropy viscosity
+occa::memory o_avFlux; // enmu grad U_b, 3*nEq fields, row 3b+d
+occa::memory o_avFaceM; // F_b.n_M on the trace, nEq fields of faceOffset
+occa::memory o_avFaceP; // F_M.n_M + F_P.n_P after the exchange
+oogs_t *gshAV = nullptr;
+int avStep = 0;   // steps taken (istep in eval_enmu)
+dfloat avDt = 0;  // dt of the current step
+
 occa::kernel primitivesKernel;
 occa::kernel conservedKernel;
 occa::kernel traceGatherKernel;
@@ -136,6 +152,12 @@ occa::kernel boundaryStateKernel;
 occa::kernel viscBoundaryKernel;
 occa::kernel entropyKernel;
 occa::kernel limiterKernel;
+occa::kernel avRhoSKernel;
+occa::kernel avDeviationKernel;
+occa::kernel avViscosityKernel;
+occa::kernel avGradKernel;
+occa::kernel avBoundaryKernel;
+occa::kernel avDivKernel;
 
 bool buildKernelCalled = false;
 bool setupCalled = false;
@@ -515,6 +537,72 @@ void computeRhs(double time)
                     o_faceFlux);
   surfaceLiftKernel(mesh->Nelements, fieldOffset, faceOffset, o_faceFlux, o_rhs);
 
+  // entropy viscosity (entrovisc.f::entrovisc), between advect and viscous
+  // as in getdgrhs
+  if (opt.artificialViscosity) {
+    avRhoSKernel(mesh->Nlocal, fieldOffset, o_mw, o_aa, o_s0, o_primv, o_rhoS);
+    avDeviationKernel(mesh->Nelements, fieldOffset, mesh->o_vgeo, o_rhoS, o_avDev);
+    const dfloat maxSt = platform->linAlg->amax(mesh->Nlocal, o_avDev, platform->comm.mpiComm());
+
+    avViscosityKernel(mesh->Nelements,
+                      fieldOffset,
+                      faceOffset,
+                      static_cast<int>(avStep > 1),
+                      avDt,
+                      maxSt,
+                      opt.avCstar,
+                      opt.avCmax,
+                      opt.avP,
+                      mesh->o_vgeo,
+                      mesh->o_sgeo,
+                      mesh->o_D,
+                      o_enhe,
+                      o_rhoS,
+                      o_rhoS1,
+                      o_rhoS2,
+                      o_primv,
+                      o_faceM,
+                      o_faceP,
+                      o_enmu);
+
+    // enmu * BR1 grad(U_b) (liftGrad on the conserved trace exchanged above)
+    for (int b = 0; b < nEq; b++) {
+      avGradKernel(mesh->Nelements,
+                   fieldOffset,
+                   faceOffset,
+                   b,
+                   mesh->o_vgeo,
+                   mesh->o_sgeo,
+                   mesh->o_D,
+                   o_Ucons,
+                   o_faceM,
+                   o_faceP,
+                   o_enmu,
+                   o_avFlux,
+                   o_avFaceM);
+    }
+    o_avFaceP.copyFrom(o_avFaceM, nEq * faceOffset);
+    oogs::startFinish(o_avFaceP, nEq, faceOffset, ogsDfloat, ogsAdd, gshAV);
+    if (hasBoundary) {
+      avBoundaryKernel(nTraceNodes, faceOffset, o_bcType, o_avFaceM, o_avFaceP);
+    }
+
+    // weak divergence (divQ_weak), added to o_rhs
+    for (int b = 0; b < nEq; b++) {
+      avDivKernel(mesh->Nelements,
+                  fieldOffset,
+                  faceOffset,
+                  b,
+                  mesh->o_vgeo,
+                  mesh->o_sgeo,
+                  mesh->o_D,
+                  o_avFlux,
+                  o_avFaceM,
+                  o_avFaceP,
+                  o_rhs);
+    }
+  }
+
   if (opt.viscous) {
     evaluateTransport();
 
@@ -651,7 +739,7 @@ void dgComp::buildKernel(occa::properties kernelInfo)
   kernelInfo["defines/p_bcOutflow"] = bc::OUTFLOW;
   kernelInfo["defines/p_bcOutflowNeumann"] = bc::OUTFLOW_NEUMANN;
 
-  // one kernel request per .okl file: dgComp.okl, dgCompLimiter.okl
+  // one kernel request per .okl file: dgComp.okl, dgCompLimiter.okl, dgCompAV.okl
   auto buildKernel = [&kernelInfo](const std::string &kernelName, const std::string &file = "dgComp") {
     const auto path = getenv("NEKRS_KERNEL_DIR") + std::string("/app/nrs/plugins/");
     const auto fileName = path + file + ".okl";
@@ -682,6 +770,12 @@ void dgComp::buildKernel(occa::properties kernelInfo)
   viscBoundaryKernel = buildKernel("dgViscBoundary");
   entropyKernel = buildKernel("dgEntropy", "dgCompLimiter");
   limiterKernel = buildKernel("dgPositivityLimiterHex3D", "dgCompLimiter");
+  avRhoSKernel = buildKernel("dgAVRhoS", "dgCompAV");
+  avDeviationKernel = buildKernel("dgAVDeviationHex3D", "dgCompAV");
+  avViscosityKernel = buildKernel("dgAVViscosityHex3D", "dgCompAV");
+  avGradKernel = buildKernel("dgAVGradHex3D", "dgCompAV");
+  avBoundaryKernel = buildKernel("dgAVBoundary", "dgCompAV");
+  avDivKernel = buildKernel("dgAVDivHex3D", "dgCompAV");
 }
 
 void dgComp::setup()
@@ -729,18 +823,25 @@ void setupImpl(const dgComp::thermo_t &th)
 
   readOptions();
 
-  nekrsCheck(opt.reacting || opt.artificialViscosity,
+  nekrsCheck(opt.reacting,
              platform->comm.mpiComm(),
              EXIT_FAILURE,
              "%s\n",
-             "dgComp: chemistry and AV are not implemented yet; see doc/dg/ROADMAP.md");
-  // the limiter's entropy step needs s0 (s0.dat for thermo = nasa)
-  nekrsCheck(opt.positivityLimiter && th.s0.size() != static_cast<size_t>(nspec),
+             "dgComp: chemistry is not implemented yet; see doc/dg/ROADMAP.md");
+  // the limiter's entropy step and the entropy viscosity need s0 (s0.dat for
+  // thermo = nasa)
+  nekrsCheck((opt.positivityLimiter || opt.artificialViscosity) && th.s0.size() != static_cast<size_t>(nspec),
              platform->comm.mpiComm(),
              EXIT_FAILURE,
-             "dgComp: positivityLimiter needs s0 for every species (%zu values, nspec = %d)\n",
+             "dgComp: positivityLimiter and artificialViscosity need s0 for every species (%zu values, nspec = %d)\n",
              th.s0.size(),
              nspec);
+  // eval_enhe divides the shortest element edge by N - 1
+  nekrsCheck(opt.artificialViscosity && mesh->N < 2,
+             platform->comm.mpiComm(),
+             EXIT_FAILURE,
+             "dgComp: artificialViscosity needs polynomialOrder >= 2 (N = %d)\n",
+             mesh->N);
   // EC energy flux has T terms up to fjT(4) (runcomp.f: npa <= 5 with ifVolEC)
   nekrsCheck(opt.volumeFlux == 1 && npa > 5,
              platform->comm.mpiComm(),
@@ -803,6 +904,36 @@ void setupImpl(const dgComp::thermo_t &th)
 
     o_bcData = platform->device.malloc<dfloat>((5 + nspec) * faceOffset);
     platform->linAlg->fill((5 + nspec) * faceOffset, 0.0, o_bcData);
+
+    // entropy-viscosity element size (entrovisc.f::eval_enhe, 3D): the
+    // shortest of the 12 corner-to-corner edges divided by N - 1
+    if (opt.artificialViscosity) {
+      const int Nq = mesh->Nq;
+      auto node = [&](dlong e, int i, int j, int k) { return e * mesh->Np + k * Nq * Nq + j * Nq + i; };
+      auto dist = [&](dlong a, dlong b) {
+        const dfloat dx = x[a] - x[b];
+        const dfloat dy = y[a] - y[b];
+        const dfloat dz = z[a] - z[b];
+        return std::sqrt(dx * dx + dy * dy + dz * dz);
+      };
+      const int c[2] = {0, Nq - 1};
+      std::vector<dfloat> enhe(mesh->Nelements);
+      for (dlong e = 0; e < mesh->Nelements; e++) {
+        dfloat h = std::numeric_limits<dfloat>::max();
+        for (int p = 0; p < 2; p++) {
+          for (int q = 0; q < 2; q++) {
+            h = std::min(h, dist(node(e, 0, c[p], c[q]), node(e, Nq - 1, c[p], c[q]))); // r edges
+            h = std::min(h, dist(node(e, c[p], 0, c[q]), node(e, c[p], Nq - 1, c[q]))); // s edges
+            h = std::min(h, dist(node(e, c[p], c[q], 0), node(e, c[p], c[q], Nq - 1))); // t edges
+          }
+        }
+        enhe[e] = h / (Nq - 2);
+      }
+      o_enhe = platform->device.malloc<dfloat>(std::max<dlong>(mesh->Nelements, 1));
+      if (mesh->Nelements > 0) {
+        o_enhe.copyFrom(enhe.data(), mesh->Nelements);
+      }
+    }
   }
 
   o_Ucons = platform->device.malloc<dfloat>(nEq * fieldOffset);
@@ -889,6 +1020,35 @@ void setupImpl(const dgComp::thermo_t &th)
                           platform->device.occaDevice(),
                           NULL,
                           OOGS_AUTO);
+  }
+
+  // Entropy viscosity: the gradient lift reuses the conserved trace in
+  // o_faceM/o_faceP; the central AV flux needs its own exchange of F_b.n.
+  if (opt.artificialViscosity) {
+    o_rhoS = platform->device.malloc<dfloat>(fieldOffset);
+    o_rhoS1 = platform->device.malloc<dfloat>(fieldOffset);
+    o_rhoS2 = platform->device.malloc<dfloat>(fieldOffset);
+    o_avDev = platform->device.malloc<dfloat>(fieldOffset);
+    o_enmu = platform->device.malloc<dfloat>(fieldOffset);
+    o_avFlux = platform->device.malloc<dfloat>(3 * nEq * fieldOffset);
+    o_avFaceM = platform->device.malloc<dfloat>(nEq * faceOffset);
+    o_avFaceP = platform->device.malloc<dfloat>(nEq * faceOffset);
+    for (auto *o : {&o_rhoS, &o_rhoS1, &o_rhoS2, &o_avDev, &o_enmu}) {
+      platform->linAlg->fill(fieldOffset, 0.0, *o);
+    }
+    platform->linAlg->fill(3 * nEq * fieldOffset, 0.0, o_avFlux);
+    platform->linAlg->fill(nEq * faceOffset, 0.0, o_avFaceM);
+
+    gshAV = oogs::setup(Ntr,
+                        mesh->globalFaceIds,
+                        nEq,
+                        faceOffset,
+                        ogsDfloat,
+                        platform->comm.mpiComm(),
+                        1,
+                        platform->device.occaDevice(),
+                        NULL,
+                        OOGS_AUTO);
   }
 
   if (platform->comm.mpiRank() == 0) {
@@ -1056,6 +1216,16 @@ void dgComp::step(double time, dfloat dt)
 
   o_U0.copyFrom(o_Ucons, nEq * fieldOffset);
 
+  if (opt.artificialViscosity) {
+    // entropy history for d(rho s)/dt in eval_enmu: rhoS1 = rho s(U^n),
+    // rhoS2 = rho s(U^{n-1}); o_primv is current for U^n. Every stage uses
+    // its own rho s against this history with the full dt, as the Fortran.
+    o_rhoS2.copyFrom(o_rhoS1, fieldOffset);
+    avRhoSKernel(mesh->Nlocal, fieldOffset, o_mw, o_aa, o_s0, o_primv, o_rhoS1);
+    avStep++;
+    avDt = dt;
+  }
+
   for (int s = 0; s < 3; s++) {
     computeRhs(time + cstage[s] * dt);
     ssprkStageKernel(mesh->Nlocal, fieldOffset, alpha[s], beta[s], dt, o_U0, o_rhs, o_Ucons);
@@ -1218,4 +1388,20 @@ occa::memory dgComp::o_U()
 occa::memory dgComp::o_prim()
 {
   return o_primv;
+}
+
+bool dgComp::artificialViscosity()
+{
+  return opt.artificialViscosity;
+}
+
+occa::memory dgComp::o_avViscosity()
+{
+  checkReady("o_avViscosity");
+  nekrsCheck(!opt.artificialViscosity,
+             platform->comm.mpiComm(),
+             EXIT_FAILURE,
+             "%s\n",
+             "dgComp::o_avViscosity needs [DGCOMP] artificialViscosity = yes");
+  return o_enmu;
 }

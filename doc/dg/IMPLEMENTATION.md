@@ -20,10 +20,11 @@ Last updated: 2026-11-30
 | `src/app/nrs/plugins/dgComp.cpp` | 1221 | host side: options, thermo and transport input, memory, face exchange setup, boundary setup, RK driver, checkpoint fields |
 | `src/app/nrs/plugins/kernels/dgComp.okl` | 1447 | device kernels, one per pointwise or per-element operation |
 | `src/app/nrs/plugins/kernels/dgCompLimiter.okl` | 470 | positivity limiter (`dgPositivityLimiterHex3D`) and pointwise entropy (`dgEntropy`); its own `dgCompLimiter::` kernel request |
+| `src/app/nrs/plugins/kernels/dgCompAV.okl` | 560 | entropy viscosity (`dgAVViscosityHex3D`), its BR1 gradient, boundary and weak-divergence kernels; its own `dgCompAV::` kernel request |
 
 The code is short for three reasons.
 
-1. **Most of the physics is not ported yet.** The plugin is at milestone M1. The inviscid fluxes are in (KEP and EC volume fluxes; LLF, HLL, HLLC and blended interface fluxes), and so are the BR1 viscous terms with mixture-averaged transport and the boundary conditions. So is the positivity limiter. The CFL, entropy viscosity and the chemistry are absent. That accounts for about 2k of the 4.3k Fortran lines; see the *Status* column in §3. The plugin grows as those land. New features get their own `.okl` file (the limiter is in `dgCompLimiter.okl`; entropy viscosity will follow), each with its own kernel request. The existing kernels stay in `dgComp.okl`, which can be split per topic later (for example `dgFlux.okl`, `dgViscous.okl`) without changing the API. Small device helpers (EOS, the Newton solve for T) are copied into each file for now.
+1. **Most of the physics is not ported yet.** The plugin is at milestone M1. The inviscid fluxes are in (KEP and EC volume fluxes; LLF, HLL, HLLC and blended interface fluxes), and so are the BR1 viscous terms with mixture-averaged transport and the boundary conditions. So are the positivity limiter and the entropy viscosity. The CFL and the chemistry are absent. That accounts for about 2k of the 4.3k Fortran lines; see the *Status* column in §3. The plugin grows as those land. New features get their own `.okl` file (the limiter is in `dgCompLimiter.okl`, entropy viscosity in `dgCompAV.okl`), each with its own kernel request. The existing kernels stay in `dgComp.okl`, which can be split per topic later (for example `dgFlux.okl`, `dgViscous.okl`) without changing the API. Small device helpers (EOS, the Newton solve for T) are copied into each file for now.
 2. **nekRS supplies what the Fortran built by hand.** These include `full2face`, `gs_op` on `dg_hndlx`, `bm1`/`jacmi`, `rxm1..tzm1`, `area`/`unx`, `dg_setup` and the `.fld` I/O. In nekRS they are `mesh->vmapM`, `oogs` on `mesh->globalFaceIds`, `mesh->o_vgeo`/`o_sgeo`, `mesh->o_LMM` and the checkpoint writer.
 3. **Small Fortran helpers become one line inside a kernel.** For example `eval_EOS_D` is `rho = p / (Ru T sum(Y/W))` in `dgConserved`, and `eval_dgeh` is `h = (rhoE + p)/rho` in `dgPrimitives`.
 
@@ -88,7 +89,7 @@ nekRS time loop (solver = none, so nekRS only advances time and writes checkpoin
 
 **Sign convention:** the Fortran `rkRHS` is −dU/dt. `o_rhs` in nekRS is +dU/dt. Keep this in mind when you compare dumps.
 
-**Status.** With `viscous = no` a nekRS run matches a Nek5000 run with `ifviscous = .false.`; the inviscid HLLC compHIT matches to 12-13 digits (TRACKER B-05). With `viscous = yes` (BR1, T-31; fit-based transport, T-50) the viscous HLLC compHIT matches CompNek5000 to about 1e-7 relative over 4.5 τ0. The transport inside `computeRhs` is evaluated at stage states; `dgComp::computeTransport()` evaluates it at the end-of-step state, which is what the Fortran `vis1` holds when `userchk` runs. The EC volume flux (T-49) and the boundary conditions (T-36) build and run in `dgCompDMR3D` at Mach 2. The positivity limiter (T-37) is written but not compiled yet.
+**Status.** With `viscous = no` a nekRS run matches a Nek5000 run with `ifviscous = .false.`; the inviscid HLLC compHIT matches to 12-13 digits (TRACKER B-05). With `viscous = yes` (BR1, T-31; fit-based transport, T-50) the viscous HLLC compHIT matches CompNek5000 to about 1e-7 relative over 4.5 τ0. The transport inside `computeRhs` is evaluated at stage states; `dgComp::computeTransport()` evaluates it at the end-of-step state, which is what the Fortran `vis1` holds when `userchk` runs. The EC volume flux (T-49) and the boundary conditions (T-36) build and run in `dgCompDMR3D` at Mach 2. The positivity limiter (T-37) runs `dgCompDMR3D` at Mach 10 to t = 0.2. The entropy viscosity (T-38) is written but not compiled yet.
 
 **Boundary faces in nekRS form.** The face exchange adds nothing at a boundary node, so `faceP = faceM` there after the oogs add. `dgBoundaryState` then sets `faceP = faceM + ghost`, and every interface kernel reads the ghost as the P state with no boundary branch of its own. For the viscous terms the BR1 gradient lift sees the same ghost through `faceP`; `dgViscBoundary` sets the normal viscous flux on the P side (zero energy and species flux at wall and symmetry faces, interior flux elsewhere).
 
@@ -115,7 +116,7 @@ Names without a file are in `dgComp.cpp` (host) or `kernels/dgComp.okl` (kernels
 
 | Fortran | nekRS | status | notes / task |
 |---|---|---|---|
-| `runcompdg` (setup branch: `dg_setup`, `dg_setup2`, `eval_enhe`) | `dgComp::setup()` → `setupImpl` | partial | no `eval_enhe` (T-38) |
+| `runcompdg` (setup branch: `dg_setup`, `dg_setup2`, `eval_enhe`) | `dgComp::setup()` → `setupImpl` | ported | `eval_enhe` (3D) is computed on the host from the element corners when `artificialViscosity = yes` (T-38) |
 | `runcompdg` (unsplit branch: `compress_cfl` + `SSPRK3(dt)`) | `dgComp::step(time, dt)`, called from `UDF_ExecuteStep` | partial | dt is fixed from the par file, no CFL (T-20) |
 | `runcompdg` (Strang branch: flow dt/2, chem dt, flow dt/2) | — | todo | T-39; setup aborts if `reacting = yes` |
 | `check_mass_int` | `dgCompHIT.udf::checkConservation` (cons.dat) | partial | case level, not in the plugin |
@@ -136,7 +137,7 @@ Names without a file are in `dgComp.cpp` (host) or `kernels/dgComp.okl` (kernels
 
 | Fortran | nekRS | status | notes / task |
 |---|---|---|---|
-| `eval_dependent_vars` | `dgComp::computePrimitives` → `dgPrimitives` | partial | ported: ρ, Y (with clip), W̄, u, T (Newton), γ, a, h, p. μ, λ, ρD_k are in the separate `dgTransport` kernel (T-50). Not yet: ω̇ (T-40), entropy `ss`/`si` as a field (T-38), Mach |
+| `eval_dependent_vars` | `dgComp::computePrimitives` → `dgPrimitives` | partial | ported: ρ, Y (with clip), W̄, u, T (Newton), γ, a, h, p. μ, λ, ρD_k are in the separate `dgTransport` kernel (T-50). Not yet: ω̇ (T-40), Mach. Entropy is not a primitive: ρs is computed where needed, by `dgAVRhoS` for AV (T-38) and inside the limiter (T-37) |
 | (entropy `ss` and `s0min` in `eval_dependent_vars`, first call) | `dgEntropy` (`dgCompLimiter.okl`) + `platform->linAlg->min` in `dgComp::setSolution` | ported | T-37. Only when `positivityLimiter = yes`; s0min is the global min of s at the initial state |
 | (transport part of `eval_dependent_vars`: `viscosity`, `thermalconductivity`, `getmixdiffcoeffs`) | `dgTransport` | ported | T-50. Mode 1 (`transport = fits`): Cantera `MixTransport` formulas from the fits in `visc/cond/diff.dat`. Mode 0 (`constant`): μ, λ = μ cp/Pr, ρD = μ/(Pr Le). Writes ρD_k, as `diff1` holds |
 | (Newton for T inside `eval_dependent_vars`) | `dgPrimitives`, `#if !p_perfectGas` | ported | same start (500 K), tolerance (1e-8), cap (1000). The species sum is folded into mixture coefficients before the loop, which is algebraically identical |
@@ -179,7 +180,7 @@ Names without a file are in `dgComp.cpp` (host) or `kernels/dgComp.okl` (kernels
 
 | Fortran | nekRS | status | notes / task |
 |---|---|---|---|
-| `getdgrhs` | `computeRhs` | partial | inviscid and viscous (BR1) parts ported; AV and source hooks are TODO comments |
+| `getdgrhs` | `computeRhs` | partial | inviscid, AV and viscous (BR1) parts ported, in the Fortran order (advect, entrovisc, viscous); the source hook is a TODO comment |
 | `compf` (ω̇ in the species RHS, unsplit) | — | todo | T-40 (M4) |
 
 ### compbc.f — boundary conditions
@@ -213,11 +214,21 @@ Names without a file are in `dgComp.cpp` (host) or `kernels/dgComp.okl` (kernels
 
 | Fortran | nekRS | status | notes / task |
 |---|---|---|---|
-| `entrovisc` | — | todo | T-38 |
-| `liftGrad` | `br1GradLift` in `dgViscGradHex3D` | ported | T-31; reused by T-38 |
-| `divQ_weak` | `dgViscDivHex3D` (`br1DivFace` for the face term) + `dgViscTraceGather` + oogs | ported | T-31; reused by T-38 |
+| `entrovisc` | AV block of `computeRhs`: `dgAVGradHex3D` per conserved field, oogs exchange of F·n, `dgAVBoundary`, `dgAVDivHex3D` per field (`kernels/dgCompAV.okl`) | ported | T-38. Not compiled yet |
+| `liftGrad` | `br1GradLift` in `dgViscGradHex3D`; `avGradLift` in `dgAVGradHex3D` (conserved trace) | ported | T-31, T-38 |
+| `divQ_weak` | `dgViscDivHex3D` (`br1DivFace` for the face term) + `dgViscTraceGather` + oogs; `dgAVDivHex3D` for AV | ported | T-31, T-38. `dgAVGradHex3D` writes F·n to the trace itself (no separate trace gather) |
 | `divQ_strong` | — | n/a | not on the BR1 path |
-| `eval_enmu`, `eval_enhe`, `eval_lmf_visc_reg` | — | todo | T-38; setup aborts if `artificialViscosity = yes` |
+| `compbc_visc` (`'AV'`) | `dgAVBoundary` | ported | T-38. Zero AV face flux on every boundary type |
+| `eval_enmu` | `dgAVRhoS`, `dgAVDeviationHex3D` + `linAlg->amax` (maxSt), `dgAVViscosityHex3D` | ported | T-38. See the deviations below |
+| `eval_enhe` | host loop in `setupImpl` | ported | T-38. 3D branch: shortest of the 12 corner-to-corner edges / (N - 1), one value per element |
+| `eval_lmf_visc_reg` | — | not ported | not called on the `ifavisc` path of `getdgrhs` |
+
+Deviations of the entropy viscosity from `entrovisc.f`:
+- **B-08 fixed.** The 3D smoothing uses the -z neighbour for the 6th term; the Fortran (`entrovisc.f:319`) reads +z twice.
+- **maxSt ≤ 0.** When rho s is constant in every element (uniform flow, e.g. the first steps away from a shock), maxSt = 0 and the Fortran divides by zero. Here enmutmp = 0 then.
+- **rho s history.** rhoS1 and rhoS2 are rho s at the start of this step and the previous one, set in `dgComp::step`; every SSPRK3 stage compares its own rho s with them using the full dt, as the Fortran does. The step counter starts at 1 in each run (no restart yet), so the first step is first order.
+- **Weak divergence.** Same exact-quadrature weak form as `dgViscDivHex3D` (T-31), which equals the Fortran `divQ_weak` on GLL nodes.
+- **div u for thta.** From the BR1-lifted velocity gradient on the primitive trace, the gradient `eval_dudx` computes. d(rho s u)/dx is the element-local strong derivative without lift (`opdiv`/`bm1`), as in the Fortran.
 
 ### cantera_stubs.f and core/ftnlib.cpp — Cantera
 
@@ -268,7 +279,7 @@ Names without a file are in `dgComp.cpp` (host) or `kernels/dgComp.okl` (kernels
 | `dmr_state` / `useric` | `dmrState` kernel in `dgCompDMR3D.oudf` + `dgComp::conservedFromPrimitives` | written |
 | `userbc_comp` (moving-shock inflow) | `dgComp::setBoundaryData` lambda running `dmrState` on `dgComp::o_faceCoords()` at the stage time | written |
 | positivity limiter (`ifpplim`) | `[DGCOMP] positivityLimiter = yes` | written (T-37) |
-| AV (`ifavisc`) | — | todo (T-38) |
+| AV (`ifavisc`, userparam02-04) | `[DGCOMP] artificialViscosity = yes`, `avCstar = 1.0`, `avCmax = 0.3`, `avP = 0.7` | written (T-38) |
 
 ## 5. Comparing with a Nek5000 run
 

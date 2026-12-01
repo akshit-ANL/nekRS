@@ -105,9 +105,10 @@ void UDF_ExecuteStep(double time, int tstep)
   const dfloat dt = nrs->dt[0];
   dgComp::step(time - dt, dt);
 
-  // Without AV (and with positivityLimiter = no), the first sign of trouble is
-  // rho or p dropping towards zero near the shock. Print both every step
-  // early on, every 100 steps after, and whenever either is not positive.
+  // Without AV or the limiter, the first sign of trouble is rho or p dropping
+  // towards zero near the shock. Print both every step early on, every 100
+  // steps after, and whenever either is not positive; with AV also the
+  // largest entropy viscosity.
   auto mesh = nrs->meshV;
   const auto offset = nrs->fieldOffset;
   auto o_prim = dgComp::o_prim();
@@ -117,9 +118,16 @@ void UDF_ExecuteStep(double time, int tstep)
       platform->linAlg->min(mesh->Nlocal, o_prim.slice(dgComp::prim::P * offset), platform->comm.mpiComm());
   if (tstep <= 20 || tstep % 100 == 0 || !(rhoMin > 0) || !(pMin > 0)) {
     const auto lambda = dgComp::maxWaveSpeed();
+    const dfloat muMax = dgComp::artificialViscosity()
+                             ? platform->linAlg->max(mesh->Nlocal, dgComp::o_avViscosity(), platform->comm.mpiComm())
+                             : 0;
     if (platform->comm.mpiRank() == 0) {
       std::cout << "dgCompDMR3D: step " << tstep << "  min(rho) = " << rhoMin << "  min(p) = " << pMin
-                << "  max(|u| + a) = " << lambda << std::endl;
+                << "  max(|u| + a) = " << lambda;
+      if (dgComp::artificialViscosity()) {
+        std::cout << "  max(enmu) = " << muMax;
+      }
+      std::cout << std::endl;
     }
   }
 }

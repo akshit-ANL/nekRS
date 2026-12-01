@@ -308,7 +308,6 @@ blendSwRho                  <float>                                    hllcBlend
                             0.1 [D]                                    blend at subsonic faces (userparam08)
 
 volumeFlux                  kep [D], ec                                kinetic-energy preserving or entropy conserving
-                                                                       (ec not implemented yet)
 
 viscous                     true, false [D]                            BR1 viscous terms (periodic meshes only)
 
@@ -328,18 +327,19 @@ splitChemistry              true, false [D]                            Strang-sp
 clip                        true, false [D]                            clip T in the Newton solve
 positivityLimiter           true, false [D]                            Zhang-Shu limiter after each RK stage
                                                                        (rho, rho Y_k, internal energy, entropy)
-artificialViscosity         true, false [D]                            entropy viscosity
+artificialViscosity         true, false [D]                            entropy viscosity (entrovisc.f), applied to
+                                                                       every conserved field; needs N >= 2
 fullInterfaceLLF            true, false [D]
 
 dtChem                      <float>                                    chemistry sub-step (userparam01)
                                                                        must be > 0 if reacting = true
 
-avCstar                     <float>                                    entropy viscosity c* (userparam02)
-                            1.0 [D]
-avCmax                      <float>                                    entropy viscosity cmax (userparam03)
-                            0.3 [D]
-avP                         <float>                                    entropy viscosity P (userparam04)
-                            0.7 [D]
+avCstar                     <float>                                    entropy viscosity c* (userparam02):
+                            1.0 [D]                                    mu_E = c* h^2 |entropy residual|/max|rho s - mean|
+avCmax                      <float>                                    entropy viscosity cmax (userparam03):
+                            0.3 [D]                                    cap mu_max = cmax h max(|u| + a)
+avP                         <float>                                    entropy viscosity P (userparam04):
+                            0.7 [D]                                    scale of the neighbour-smoothed value
 
 thermo = nasa reads these files from the case directory, nspec per file in species order (all mandatory):
   aa.dat                    nspec*npa values, species by species       cp_k(T) = sum_c aa[c] T^c, J/(kg K)

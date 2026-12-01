@@ -8,11 +8,11 @@ This is the nekRS port of the CompNek5000 case `dg_examples/dmr2d` (Woodward & C
 
 It is the first dgComp case with real (non-periodic) boundaries: inflow, outflow and a slip wall.
 
-**Status: builds and runs at Mach 2. Mach 10 failed at step 5 without shock capturing (2026-11-30, Polaris). The positivity limiter is now on in the par file (written 2026-12-01, not compiled yet); artificial viscosity is not ported.**
+**Status: with the positivity limiter, Mach 10 runs to t = 0.2 (2026-12-01, Polaris, N = 4). Without it, Mach 10 failed at step 5 (2026-11-30). The shock, Mach stem, triple point and wall jet are where the dmr2d run has them; with the limiter alone the field oscillates behind the shocks. Entropy viscosity (`artificialViscosity = yes`, as dmr2d) is ported but not yet compiled or run.**
 - Boundary conditions: inflow, symmetry (slip wall) and Neumann outflow, through `[DGCOMP] boundaryTypeMap` (see [Boundaries](#boundaries)).
 - The inflow data is the exact moving-shock state at each stage time. It is computed on the GPU by `dmrState` in `dgCompDMR3D.oudf`, which the udf includes inside `#ifdef __okl__`. The same kernel writes the initial condition.
-- **Positivity limiter on, no artificial viscosity yet.** dmr2d runs with both. Without either, Mach 10 lost positivity near the shock within a few steps: the first run aborted at step 5 with `Unreasonable FLUID CFL (value: inf)`. `positivityLimiter = yes` (Zhang-Shu, after every SSPRK3 stage) keeps rho, rho e and rho (s - s0min) positive at every node, but it does not damp the oscillations at the shock, so Mach 10 may still need AV. The par file keeps `mach = 2`; raise it step by step.
-- No CFL control: dt is fixed. With Ms = 10 the post-shock |u| + a is 8.25 + 4.52 = 12.8, so dt = 5e-5 gives dt (|u| + a) N / h = 0.05 (h = 1/24, N = 3), as in dmr2d. The udf prints max(|u| + a) at startup, and min(rho), min(p) and max(|u| + a) for steps 1-20, every 100 steps, and at any step where min(rho) or min(p) is not positive.
+- **Positivity limiter and entropy viscosity on, as in dmr2d.** Without either, Mach 10 lost positivity near the shock within a few steps: the first run aborted at step 5 with `Unreasonable FLUID CFL (value: inf)`. `positivityLimiter = yes` (Zhang-Shu, after every SSPRK3 stage) keeps rho, rho e and rho (s - s0min) positive at every node, but it does not damp the oscillations at the shock. `artificialViscosity = yes` adds the entropy viscosity of `entrovisc.f` with the dmr2d constants (`avCstar = 1`, `avCmax = 0.3`, `avP = 0.7`, userparam02-04). Set `artificialViscosity = no` to see the limiter alone.
+- No CFL control: dt is fixed. With Ms = 10 the post-shock |u| + a is 8.25 + 4.52 = 12.8, so dt = 5e-5 gives dt (|u| + a) N / h = 0.05 (h = 1/24, N = 3), as in dmr2d. The udf prints max(|u| + a) at startup, and min(rho), min(p), max(|u| + a) and, with AV, max(enmu) for steps 1-20, every 100 steps, and at any step where min(rho) or min(p) is not positive.
 - No restart yet: the udf aborts when a restart file is given.
 
 ### Differences from dmr2d
@@ -22,8 +22,9 @@ It is the first dgComp case with real (non-periodic) boundaries: inflow, outflow
 | geometry | 2D | slab one element thick, symmetry on both z faces |
 | interface flux | LLF (`userparam05 = 0`) | HLL (`riemannSolver = hll`; set `llf` to match) |
 | volume flux | KEP (`ifVolEC = .false.`) | entropy conserving (`volumeFlux = ec`; set `kep` to match) |
-| shock capturing | AV + positivity limiter | positivity limiter only (AV not ported yet) |
-| Mach number | 10 | `[CASEDATA] mach`, 2 in the par file until AV is ported |
+| shock capturing | AV + positivity limiter | AV + positivity limiter |
+| AV smoothing | 2D: enmu = P (4 m + 4 neighbours)/8 thta | 3D: P (6 m + 6 neighbours)/12 thta. The slab is uniform in z, so the two z neighbours equal m and this is P (2/3 m + 1/3 avg of the 4 in-plane neighbours) thta, against P (1/2 m + 1/2 avg) in 2D: slightly less smoothing |
+| Mach number | 10 | `[CASEDATA] mach`, 10 in the par file |
 
 The z direction carries no flow: w = 0 initially and in the inflow data, and the z faces are symmetry faces.
 
@@ -94,6 +95,6 @@ mpiexec -n <nranks> nekrs --setup dgCompDMR3D
 
 The par file uses the nekRS default `checkpointEngine = nek`, so the run writes `.fld` files with velocity, pressure, temperature and density. Density is `scalar00` (ParaView S01). With `thermo = perfectGas` no mass fraction is written. Set `checkpointEngine = adios` for named fields (see `examples/dgCompHIT/README.md`).
 
-To compare with dmr2d, plot density at t = 0.2 on a z slice, over [0,3] x [0,1] as Woodward & Colella do. The Mach stem, the triple point and the slip line should match the dmr2d run with the same Mach number and fluxes. dmr2d also has AV, so it will be smoother at the shocks.
+To compare with dmr2d, plot density at t = 0.2 on a z slice, over [0,3] x [0,1] as Woodward & Colella do. The Mach stem, the triple point and the slip line should match the dmr2d run with the same Mach number and fluxes. Both runs have AV and the limiter; the AV smoothing differs slightly (see the table above).
 
 When the limiter is on, the plugin prints `dgComp: positivity limiter s0min=...` at startup: the minimum entropy of the initial state, which the limiter keeps rho (s - s0min) above.

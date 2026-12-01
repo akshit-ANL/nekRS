@@ -45,7 +45,9 @@
 //   positivityLimiter = no    # ifpplim: Zhang-Shu limiter after each SSPRK3 stage
 //                             # (rho, rho Y_k, internal energy, entropy >= s0min);
 //                             # nasa needs s0.dat
-//   artificialViscosity = no  # ifavisc
+//   artificialViscosity = no  # ifavisc: entropy viscosity (entrovisc.f), BR1 grad U
+//                             # times enmu on every conserved field, zero AV flux at
+//                             # boundaries; needs N >= 2; nasa needs s0.dat
 //   fullInterfaceLLF = no     # ifIntLLFfull
 //   species = O2, N2          # nasa only, optional, names the Y_k output fields
 //   dtChem = 2e-9             # chemistry sub-step      (userparam01), reacting only
@@ -211,6 +213,13 @@ int Neq();
 int Nprim();
 occa::memory o_U();
 occa::memory o_prim();
+
+// [DGCOMP] artificialViscosity
+bool artificialViscosity();
+
+// Entropy viscosity enmu (fieldOffset) from the last RHS evaluation, i.e.
+// the third SSPRK3 stage of the last step. Needs artificialViscosity = yes.
+occa::memory o_avViscosity();
 
 } // namespace dgComp
 

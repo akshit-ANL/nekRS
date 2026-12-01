@@ -32,12 +32,14 @@ reacting = no
 splitChemistry = no
 clip = no
 positivityLimiter = yes    # dmr2d uses .true.
-artificialViscosity = no   # dmr2d uses .true.; not ported yet
+artificialViscosity = yes  # dmr2d uses .true. (entropy viscosity)
+avCstar = 1.0              # dmr2d userparam02
+avCmax = 0.3               # dmr2d userparam03
+avP = 0.7                  # dmr2d userparam04
 fullInterfaceLLF = no
 
 # case inputs, read by dgCompDMR3D.udf (not by the plugin)
 [CASEDATA]
-mach = 2                   # Woodward & Colella use 10. Without the limiter Mach 10 lost
-                           # positivity within a few steps; with the limiter alone it may
-                           # still be unstable (the limiter keeps rho, p > 0 but does not
-                           # damp oscillations). Raise mach step by step; AV comes next
+mach = 10                  # Woodward & Colella and dmr2d. Without the limiter Mach 10 lost
+                           # positivity within a few steps; with the limiter alone it ran to
+                           # t = 0.2 but oscillates behind the shocks, which AV damps

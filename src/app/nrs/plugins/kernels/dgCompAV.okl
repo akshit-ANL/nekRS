@@ -1,0 +1,595 @@
+// dgComp entropy viscosity (port of CompNek5000 entrovisc.f: entrovisc,
+// eval_enmu, liftGrad and divQ_weak with the 'AV' boundary flux). The
+// element size (eval_enhe) is computed on the host in dgComp.cpp.
+//
+// Built from the same kernelInfo as dgComp.okl (request "dgCompAV::"), so the
+// same defines are available: p_Nspec, p_Npa, p_Neq, p_Ru, p_P*. The entropy
+// helper is repeated here (as in dgCompLimiter.okl) rather than shared through
+// an #include.
+//
+// Conserved fields (stride offset): 0..2 rho*u, 3 rho*E, 4.. rho*Y_k.
+// Trace (stride faceOffset): sk = e*p_NfacesNfp + f*p_Nfp + n, conserved
+// fields first, then the primitives at p_Neq + fld. faceP holds M + P after
+// the face exchange, with the ghost state on boundary faces.
+//
+// Per RHS evaluation (computeRhs):
+//   dgAVRhoS              rho*s at every node
+//   dgAVDeviationHex3D    rho*s minus its element average, for maxSt
+//   dgAVViscosityHex3D    enmu (eval_enmu)
+//   dgAVGradHex3D         enmu * BR1 grad(U_b) and its normal component on
+//                         the trace, one launch per conserved field b
+//   dgAVBoundary          zero AV face flux on boundary faces
+//   dgAVDivHex3D          weak divergence into rhs row b, one launch per b
+
+#define p_avTref 298.15
+#define p_avPref 101325.0
+#define p_avYmin 1e-16  // partial-pressure floor in the entropy
+#define p_avBeta 0.01   // eval_enmu Beta_i (smaller -> smoother)
+#define p_avEps 1e-15   // eval_enmu eps_i
+
+// Mixture entropy per unit mass (compvar.f lines 169-181), the same formula
+// as limEntropy in dgCompLimiter.okl:
+//   s = sum_k Y_k s_k,
+//   s_k = s0_k + aa_k0 ln(T/298.15) - (Ru/W_k) ln(p_k/101325)
+//         + sum_{c=1}^{npa-1} aa_kc (T^c - 298.15^c)/c,
+//   p_k = rho max(1e-16, Y_k) Ru T / W_k.
+dfloat avEntropy(const dfloat rho, const dfloat *Y, const dfloat T, const dfloat *mw, const dfloat *aa,
+                 const dfloat *s0)
+{
+  const dfloat lnT = log(T / p_avTref);
+  dfloat s = 0;
+  for (int k = 0; k < p_Nspec; k++) {
+    const dfloat Rk = p_Ru / mw[k];
+    const dfloat pk = rho * fmax(p_avYmin, Y[k]) * Rk * T;
+    dfloat sk = s0[k] + aa[k * p_Npa] * lnT - Rk * log(pk / p_avPref);
+    dfloat Tc = 1;
+    dfloat Trc = 1;
+    for (int c = 1; c < p_Npa; c++) {
+      Tc *= T;
+      Trc *= p_avTref;
+      sk += aa[k * p_Npa + c] * (Tc - Trc) / c;
+    }
+    s += Y[k] * sk;
+  }
+  return s;
+}
+
+// rho*s at every node (compvar.f rhoS), from the primitives
+@kernel void dgAVRhoS(const dlong N,
+                      const dlong offset,
+                      @ restrict const dfloat *mw,
+                      @ restrict const dfloat *aa,
+                      @ restrict const dfloat *s0,
+                      @ restrict const dfloat *P,
+                      @ restrict dfloat *rhoS)
+{
+  for (dlong n = 0; n < N; ++n; @tile(p_blockSize, @outer, @inner)) {
+    if (n < N) {
+      dfloat Y[p_Nspec];
+      for (int k = 0; k < p_Nspec; k++) {
+        Y[k] = P[n + (p_PY0 + k) * offset];
+      }
+      const dfloat rho = P[n + p_PRHO * offset];
+      rhoS[n] = rho * avEntropy(rho, Y, P[n + p_PT * offset], mw, aa, s0);
+    }
+  }
+}
+
+// rhoStp = rhoS - avgSt with avgSt the JW-weighted element average
+// (eval_enmu, vlsc2(rhoS, bm1)/vlsum(bm1)). The host takes the global
+// max |rhoStp|: maxSt.
+@kernel void dgAVDeviationHex3D(const dlong Nelements,
+                                const dlong offset,
+                                @ restrict const dfloat *vgeo,
+                                @ restrict const dfloat *rhoS,
+                                @ restrict dfloat *dev)
+{
+  for (dlong e = 0; e < Nelements; ++e; @outer(0)) {
+    @shared dfloat s_sum[p_Nq][p_Nq];
+    @shared dfloat s_vol[p_Nq][p_Nq];
+
+    for (int j = 0; j < p_Nq; ++j; @inner(1)) {
+      for (int i = 0; i < p_Nq; ++i; @inner(0)) {
+        dfloat sum = 0, vol = 0;
+        for (int k = 0; k < p_Nq; ++k) {
+          const dlong id = e * p_Np + k * p_Nfp + j * p_Nq + i;
+          const dlong gid = e * p_Np * p_Nvgeo + k * p_Nfp + j * p_Nq + i;
+          const dfloat JW = vgeo[gid + p_JWID * p_Np];
+          sum += JW * rhoS[id];
+          vol += JW;
+        }
+        s_sum[j][i] = sum;
+        s_vol[j][i] = vol;
+      }
+    }
+
+    @barrier();
+
+    for (int j = 0; j < p_Nq; ++j; @inner(1)) {
+      for (int i = 0; i < p_Nq; ++i; @inner(0)) {
+        dfloat sum = 0, vol = 0;
+        for (int jj = 0; jj < p_Nq; jj++) {
+          for (int ii = 0; ii < p_Nq; ii++) {
+            sum += s_sum[jj][ii];
+            vol += s_vol[jj][ii];
+          }
+        }
+        const dfloat avg = sum / vol;
+        for (int k = 0; k < p_Nq; ++k) {
+          const dlong id = e * p_Np + k * p_Nfp + j * p_Nq + i;
+          dev[id] = rhoS[id] - avg;
+        }
+      }
+    }
+  }
+}
+
+// BR1 lift of the velocity divergence from trace node sk (eval_dudx,
+// liftGrad): (n . (u_P - u_M))/2 sJ w / (J w), from the primitive trace.
+dfloat avDivuLift(const dlong sk, const dlong faceOffset, const dfloat *sgeo, const dfloat *faceM,
+                  const dfloat *faceP)
+{
+  dfloat s = 0;
+  for (int d = 0; d < 3; d++) {
+    const dlong t = sk + (p_Neq + p_PU + d) * faceOffset;
+    const dfloat jump = faceP[t] - 2 * faceM[t]; // P - M, faceP = M + P
+    s += jump * sgeo[sk * p_Nsgeo + p_NXID + d];
+  }
+  return 0.5 * s * sgeo[sk * p_Nsgeo + p_WSJID] * sgeo[sk * p_Nsgeo + p_IJWID];
+}
+
+// Entropy viscosity enmu at every node (entrovisc.f::eval_enmu):
+//   thta    = (div u)^2 / ((div u)^2 + Beta (|u|/h)^2 + eps)
+//             div u from the BR1 velocity gradients (eval_dudx)
+//   enRs    = d(rho s)/dt + div(rho s u)
+//             d/dt: (rhoS - rhoS1)/dt on the first step, else BDF2
+//             (1.5 rhoS - 2 rhoS1 + 0.5 rhoS2)/dt; div: element-local strong
+//             form (opdiv/bm1)
+//   enmutmp = c* h^2 |enRs| / maxSt   (0 if maxSt <= 0; the Fortran divides)
+//   enmumax = cmax h max_e(|u| + a)
+//   enmu    = P (6 m + sum of the 6 neighbours m)/12 thta,
+//             m = min(enmumax, enmutmp), neighbours mirrored at the element
+//             edges (i+1 -> i-1 at the last node, i-1 -> i+1 at the first)
+// The 6th neighbour is (i, j, k-1): entrovisc.f:319 uses tpz1 twice
+// (TRACKER B-08), fixed here.
+// h = enhe, one value per element. One element per work-group, threads
+// (j, i), each owning the column k.
+@kernel void dgAVViscosityHex3D(const dlong Nelements,
+                                const dlong offset,
+                                const dlong faceOffset,
+                                const int bdf2,
+                                const dfloat dt,
+                                const dfloat maxSt,
+                                const dfloat avCstar,
+                                const dfloat avCmax,
+                                const dfloat avP,
+                                @ restrict const dfloat *vgeo,
+                                @ restrict const dfloat *sgeo,
+                                @ restrict const dfloat *D,
+                                @ restrict const dfloat *enhe,
+                                @ restrict const dfloat *rhoS,
+                                @ restrict const dfloat *rhoS1,
+                                @ restrict const dfloat *rhoS2,
+                                @ restrict const dfloat *P,
+                                @ restrict const dfloat *faceM,
+                                @ restrict const dfloat *faceP,
+                                @ restrict dfloat *enmu)
+{
+  for (dlong e = 0; e < Nelements; ++e; @outer(0)) {
+    @shared dfloat s_D[p_Nq][p_Nq];
+    @shared dfloat s_a[p_Nq][p_Nq][p_Nq];
+    @shared dfloat s_b[p_Nq][p_Nq][p_Nq];
+    @shared dfloat s_c[p_Nq][p_Nq][p_Nq];
+    @shared dfloat s_lam[p_Nq][p_Nq];
+
+    @exclusive dfloat r_thta[p_Nq];
+    @exclusive dfloat r_mu[p_Nq];
+
+    // velocity
+    for (int j = 0; j < p_Nq; ++j; @inner(1)) {
+      for (int i = 0; i < p_Nq; ++i; @inner(0)) {
+        s_D[j][i] = D[j * p_Nq + i];
+        for (int k = 0; k < p_Nq; ++k) {
+          const dlong id = e * p_Np + k * p_Nfp + j * p_Nq + i;
+          s_a[k][j][i] = P[id + p_PU * offset];
+          s_b[k][j][i] = P[id + p_PV * offset];
+          s_c[k][j][i] = P[id + p_PW * offset];
+        }
+      }
+    }
+
+    @barrier();
+
+    // thta, and the element max of |u| + a
+    for (int j = 0; j < p_Nq; ++j; @inner(1)) {
+      for (int i = 0; i < p_Nq; ++i; @inner(0)) {
+        const dfloat h = enhe[e];
+        const dlong base = e * p_NfacesNfp;
+        dfloat lam = 0;
+        for (int k = 0; k < p_Nq; ++k) {
+          const dlong id = e * p_Np + k * p_Nfp + j * p_Nq + i;
+          const dlong gid = e * p_Np * p_Nvgeo + k * p_Nfp + j * p_Nq + i;
+
+          dfloat ur = 0, us = 0, ut = 0;
+          dfloat vr = 0, vs = 0, vt = 0;
+          dfloat wr = 0, ws = 0, wt = 0;
+          for (int l = 0; l < p_Nq; ++l) {
+            ur += s_D[i][l] * s_a[k][j][l];
+            us += s_D[j][l] * s_a[k][l][i];
+            ut += s_D[k][l] * s_a[l][j][i];
+            vr += s_D[i][l] * s_b[k][j][l];
+            vs += s_D[j][l] * s_b[k][l][i];
+            vt += s_D[k][l] * s_b[l][j][i];
+            wr += s_D[i][l] * s_c[k][j][l];
+            ws += s_D[j][l] * s_c[k][l][i];
+            wt += s_D[k][l] * s_c[l][j][i];
+          }
+          dfloat divu = vgeo[gid + p_RXID * p_Np] * ur + vgeo[gid + p_SXID * p_Np] * us +
+                        vgeo[gid + p_TXID * p_Np] * ut + vgeo[gid + p_RYID * p_Np] * vr +
+                        vgeo[gid + p_SYID * p_Np] * vs + vgeo[gid + p_TYID * p_Np] * vt +
+                        vgeo[gid + p_RZID * p_Np] * wr + vgeo[gid + p_SZID * p_Np] * ws +
+                        vgeo[gid + p_TZID * p_Np] * wt;
+
+          if (k == 0) {
+            divu += avDivuLift(base + 0 * p_Nfp + i + j * p_Nq, faceOffset, sgeo, faceM, faceP);
+          }
+          if (k == p_Nq - 1) {
+            divu += avDivuLift(base + 5 * p_Nfp + i + j * p_Nq, faceOffset, sgeo, faceM, faceP);
+          }
+          if (j == 0) {
+            divu += avDivuLift(base + 1 * p_Nfp + i + k * p_Nq, faceOffset, sgeo, faceM, faceP);
+          }
+          if (j == p_Nq - 1) {
+            divu += avDivuLift(base + 3 * p_Nfp + i + k * p_Nq, faceOffset, sgeo, faceM, faceP);
+          }
+          if (i == 0) {
+            divu += avDivuLift(base + 4 * p_Nfp + j + k * p_Nq, faceOffset, sgeo, faceM, faceP);
+          }
+          if (i == p_Nq - 1) {
+            divu += avDivuLift(base + 2 * p_Nfp + j + k * p_Nq, faceOffset, sgeo, faceM, faceP);
+          }
+
+          const dfloat spd = sqrt(s_a[k][j][i] * s_a[k][j][i] + s_b[k][j][i] * s_b[k][j][i] +
+                                  s_c[k][j][i] * s_c[k][j][i]);
+          const dfloat sL = spd / h;
+          r_thta[k] = divu * divu / (divu * divu + p_avBeta * sL * sL + p_avEps);
+          lam = fmax(lam, P[id + p_PASPD * offset] + spd);
+        }
+        s_lam[j][i] = lam;
+      }
+    }
+
+    @barrier();
+
+    // rho s u
+    for (int j = 0; j < p_Nq; ++j; @inner(1)) {
+      for (int i = 0; i < p_Nq; ++i; @inner(0)) {
+        for (int k = 0; k < p_Nq; ++k) {
+          const dlong id = e * p_Np + k * p_Nfp + j * p_Nq + i;
+          const dfloat rs = rhoS[id];
+          s_a[k][j][i] *= rs;
+          s_b[k][j][i] *= rs;
+          s_c[k][j][i] *= rs;
+        }
+      }
+    }
+
+    @barrier();
+
+    // enmutmp, clipped by enmumax
+    for (int j = 0; j < p_Nq; ++j; @inner(1)) {
+      for (int i = 0; i < p_Nq; ++i; @inner(0)) {
+        const dfloat h = enhe[e];
+        dfloat lam = 0;
+        for (int jj = 0; jj < p_Nq; jj++) {
+          for (int ii = 0; ii < p_Nq; ii++) {
+            lam = fmax(lam, s_lam[jj][ii]);
+          }
+        }
+        const dfloat muMax = avCmax * h * lam;
+
+        for (int k = 0; k < p_Nq; ++k) {
+          const dlong id = e * p_Np + k * p_Nfp + j * p_Nq + i;
+          const dlong gid = e * p_Np * p_Nvgeo + k * p_Nfp + j * p_Nq + i;
+
+          // element-local strong divergence of rho s u (opdiv / bm1, no lift)
+          dfloat ar = 0, as = 0, at = 0, br = 0, bs = 0, bt = 0, cr = 0, cs = 0, ct = 0;
+          for (int l = 0; l < p_Nq; ++l) {
+            ar += s_D[i][l] * s_a[k][j][l];
+            as += s_D[j][l] * s_a[k][l][i];
+            at += s_D[k][l] * s_a[l][j][i];
+            br += s_D[i][l] * s_b[k][j][l];
+            bs += s_D[j][l] * s_b[k][l][i];
+            bt += s_D[k][l] * s_b[l][j][i];
+            cr += s_D[i][l] * s_c[k][j][l];
+            cs += s_D[j][l] * s_c[k][l][i];
+            ct += s_D[k][l] * s_c[l][j][i];
+          }
+          const dfloat dguvw =
+              vgeo[gid + p_RXID * p_Np] * ar + vgeo[gid + p_SXID * p_Np] * as + vgeo[gid + p_TXID * p_Np] * at +
+              vgeo[gid + p_RYID * p_Np] * br + vgeo[gid + p_SYID * p_Np] * bs + vgeo[gid + p_TYID * p_Np] * bt +
+              vgeo[gid + p_RZID * p_Np] * cr + vgeo[gid + p_SZID * p_Np] * cs + vgeo[gid + p_TZID * p_Np] * ct;
+
+          const dfloat rs = rhoS[id];
+          const dfloat rs1 = rhoS1[id];
+          const dfloat drhoSdt = bdf2 ? (1.5 * rs - 2.0 * rs1 + 0.5 * rhoS2[id]) / dt : (rs - rs1) / dt;
+          const dfloat enRs = drhoSdt + dguvw;
+          const dfloat muTmp = (maxSt > 0) ? avCstar * h * h * fabs(enRs) / maxSt : 0;
+          r_mu[k] = fmin(muMax, muTmp);
+        }
+      }
+    }
+
+    @barrier();
+
+    for (int j = 0; j < p_Nq; ++j; @inner(1)) {
+      for (int i = 0; i < p_Nq; ++i; @inner(0)) {
+        for (int k = 0; k < p_Nq; ++k) {
+          s_a[k][j][i] = r_mu[k];
+        }
+      }
+    }
+
+    @barrier();
+
+    // 3D smoothing (eval_enmu, if3d branch)
+    for (int j = 0; j < p_Nq; ++j; @inner(1)) {
+      for (int i = 0; i < p_Nq; ++i; @inner(0)) {
+        const int ip = (i + 1 < p_Nq) ? i + 1 : i - 1;
+        const int im = (i > 0) ? i - 1 : i + 1;
+        const int jp = (j + 1 < p_Nq) ? j + 1 : j - 1;
+        const int jm = (j > 0) ? j - 1 : j + 1;
+        for (int k = 0; k < p_Nq; ++k) {
+          const int kp = (k + 1 < p_Nq) ? k + 1 : k - 1;
+          const int km = (k > 0) ? k - 1 : k + 1;
+          const dlong id = e * p_Np + k * p_Nfp + j * p_Nq + i;
+          const dfloat nb = s_a[k][j][ip] + s_a[k][j][im] + s_a[k][jp][i] + s_a[k][jm][i] + s_a[kp][j][i] +
+                            s_a[km][j][i];
+          enmu[id] = avP * (6.0 * s_a[k][j][i] + nb) / 12.0 * r_thta[k];
+        }
+      }
+    }
+  }
+}
+
+// BR1 lift of conserved field b from trace node sk (liftGrad with conspi,
+// consf): gr += n (U_P - U_M)/2 sJ w / (J w).
+void avGradLift(const dlong sk, const int b, const dlong faceOffset, const dfloat *sgeo, const dfloat *faceM,
+                const dfloat *faceP, dfloat *gr)
+{
+  const dlong t = sk + b * faceOffset;
+  const dfloat jump = faceP[t] - 2 * faceM[t]; // P - M, faceP = M + P
+  const dfloat c = 0.5 * jump * sgeo[sk * p_Nsgeo + p_WSJID] * sgeo[sk * p_Nsgeo + p_IJWID];
+  gr[0] += c * sgeo[sk * p_Nsgeo + p_NXID];
+  gr[1] += c * sgeo[sk * p_Nsgeo + p_NYID];
+  gr[2] += c * sgeo[sk * p_Nsgeo + p_NZID];
+}
+
+// F.n at trace node sk, for the face exchange
+void avFaceNormal(const dlong sk, const int b, const dlong faceOffset, const dfloat *sgeo, const dfloat *F,
+                  dfloat *avFaceM)
+{
+  avFaceM[sk + b * faceOffset] =
+      F[0] * sgeo[sk * p_Nsgeo + p_NXID] + F[1] * sgeo[sk * p_Nsgeo + p_NYID] + F[2] * sgeo[sk * p_Nsgeo + p_NZID];
+}
+
+// AV flux of conserved field b (entrovisc: liftGrad, then opcolv by enmu):
+// F = enmu * (strong grad U_b + BR1 lift), written to avFlux rows 3b..3b+2,
+// and F.n on each trace node of this volume node to avFaceM row b (the trace
+// gather fused in). One launch per field b.
+@kernel void dgAVGradHex3D(const dlong Nelements,
+                           const dlong offset,
+                           const dlong faceOffset,
+                           const int b,
+                           @ restrict const dfloat *vgeo,
+                           @ restrict const dfloat *sgeo,
+                           @ restrict const dfloat *D,
+                           @ restrict const dfloat *U,
+                           @ restrict const dfloat *faceM,
+                           @ restrict const dfloat *faceP,
+                           @ restrict const dfloat *enmu,
+                           @ restrict dfloat *avFlux,
+                           @ restrict dfloat *avFaceM)
+{
+  for (dlong e = 0; e < Nelements; ++e; @outer(0)) {
+    @shared dfloat s_D[p_Nq][p_Nq];
+    @shared dfloat s_q[p_Nq][p_Nq][p_Nq];
+
+    for (int j = 0; j < p_Nq; ++j; @inner(1)) {
+      for (int i = 0; i < p_Nq; ++i; @inner(0)) {
+        s_D[j][i] = D[j * p_Nq + i];
+        for (int k = 0; k < p_Nq; ++k) {
+          const dlong id = e * p_Np + k * p_Nfp + j * p_Nq + i;
+          s_q[k][j][i] = U[id + b * offset];
+        }
+      }
+    }
+
+    @barrier();
+
+    for (int j = 0; j < p_Nq; ++j; @inner(1)) {
+      for (int i = 0; i < p_Nq; ++i; @inner(0)) {
+        const dlong base = e * p_NfacesNfp;
+        for (int k = 0; k < p_Nq; ++k) {
+          const dlong id = e * p_Np + k * p_Nfp + j * p_Nq + i;
+          const dlong gid = e * p_Np * p_Nvgeo + k * p_Nfp + j * p_Nq + i;
+
+          dfloat dr = 0, ds = 0, dt = 0;
+          for (int l = 0; l < p_Nq; ++l) {
+            dr += s_D[i][l] * s_q[k][j][l];
+            ds += s_D[j][l] * s_q[k][l][i];
+            dt += s_D[k][l] * s_q[l][j][i];
+          }
+
+          dfloat gr[3];
+          gr[0] = vgeo[gid + p_RXID * p_Np] * dr + vgeo[gid + p_SXID * p_Np] * ds + vgeo[gid + p_TXID * p_Np] * dt;
+          gr[1] = vgeo[gid + p_RYID * p_Np] * dr + vgeo[gid + p_SYID * p_Np] * ds + vgeo[gid + p_TYID * p_Np] * dt;
+          gr[2] = vgeo[gid + p_RZID * p_Np] * dr + vgeo[gid + p_SZID * p_Np] * ds + vgeo[gid + p_TZID * p_Np] * dt;
+
+          const dlong sk0 = base + 0 * p_Nfp + i + j * p_Nq;
+          const dlong sk5 = base + 5 * p_Nfp + i + j * p_Nq;
+          const dlong sk1 = base + 1 * p_Nfp + i + k * p_Nq;
+          const dlong sk3 = base + 3 * p_Nfp + i + k * p_Nq;
+          const dlong sk4 = base + 4 * p_Nfp + j + k * p_Nq;
+          const dlong sk2 = base + 2 * p_Nfp + j + k * p_Nq;
+
+          if (k == 0) {
+            avGradLift(sk0, b, faceOffset, sgeo, faceM, faceP, gr);
+          }
+          if (k == p_Nq - 1) {
+            avGradLift(sk5, b, faceOffset, sgeo, faceM, faceP, gr);
+          }
+          if (j == 0) {
+            avGradLift(sk1, b, faceOffset, sgeo, faceM, faceP, gr);
+          }
+          if (j == p_Nq - 1) {
+            avGradLift(sk3, b, faceOffset, sgeo, faceM, faceP, gr);
+          }
+          if (i == 0) {
+            avGradLift(sk4, b, faceOffset, sgeo, faceM, faceP, gr);
+          }
+          if (i == p_Nq - 1) {
+            avGradLift(sk2, b, faceOffset, sgeo, faceM, faceP, gr);
+          }
+
+          const dfloat mu = enmu[id];
+          dfloat F[3];
+          for (int d = 0; d < 3; d++) {
+            F[d] = mu * gr[d];
+            avFlux[id + (3 * b + d) * offset] = F[d];
+          }
+
+          if (k == 0) {
+            avFaceNormal(sk0, b, faceOffset, sgeo, F, avFaceM);
+          }
+          if (k == p_Nq - 1) {
+            avFaceNormal(sk5, b, faceOffset, sgeo, F, avFaceM);
+          }
+          if (j == 0) {
+            avFaceNormal(sk1, b, faceOffset, sgeo, F, avFaceM);
+          }
+          if (j == p_Nq - 1) {
+            avFaceNormal(sk3, b, faceOffset, sgeo, F, avFaceM);
+          }
+          if (i == 0) {
+            avFaceNormal(sk4, b, faceOffset, sgeo, F, avFaceM);
+          }
+          if (i == p_Nq - 1) {
+            avFaceNormal(sk2, b, faceOffset, sgeo, F, avFaceM);
+          }
+        }
+      }
+    }
+  }
+}
+
+// AV face flux on boundary trace nodes (compbc_visc 'AV': qpi = 0 on every
+// boundary type): avFaceP = 2 avFaceM, so the face term of dgAVDivHex3D,
+// avFaceM - avFaceP/2, is zero.
+@kernel void dgAVBoundary(const dlong Ntrace,
+                          const dlong faceOffset,
+                          @ restrict const int *bcType,
+                          @ restrict const dfloat *avFaceM,
+                          @ restrict dfloat *avFaceP)
+{
+  for (dlong sk = 0; sk < Ntrace; ++sk; @tile(p_blockSize, @outer, @inner)) {
+    if (sk < Ntrace) {
+      if (bcType[sk] > 0) {
+        for (int b = 0; b < p_Neq; b++) {
+          avFaceP[sk + b * faceOffset] = 2 * avFaceM[sk + b * faceOffset];
+        }
+      }
+    }
+  }
+}
+
+// central BR1 face flux of field b at trace node sk, as br1DivFace in
+// dgComp.okl: (F_M + F_P)/2 . n_M sJ w / (J w) = (avFaceM - avFaceP/2) sJ w/(J w)
+dfloat avDivFace(const dlong sk, const int b, const dlong faceOffset, const dfloat *sgeo, const dfloat *avFaceM,
+                 const dfloat *avFaceP)
+{
+  return (avFaceM[sk + b * faceOffset] - 0.5 * avFaceP[sk + b * faceOffset]) * sgeo[sk * p_Nsgeo + p_WSJID] *
+         sgeo[sk * p_Nsgeo + p_IJWID];
+}
+
+// Weak-form BR1 divergence of AV flux b (entrovisc.f::divQ_weak), added to
+// rhs row b. Same exact weak form as dgViscDivHex3D in dgComp.okl.
+// One launch per field b.
+@kernel void dgAVDivHex3D(const dlong Nelements,
+                          const dlong offset,
+                          const dlong faceOffset,
+                          const int b,
+                          @ restrict const dfloat *vgeo,
+                          @ restrict const dfloat *sgeo,
+                          @ restrict const dfloat *D,
+                          @ restrict const dfloat *avFlux,
+                          @ restrict const dfloat *avFaceM,
+                          @ restrict const dfloat *avFaceP,
+                          @ restrict dfloat *rhs)
+{
+  for (dlong e = 0; e < Nelements; ++e; @outer(0)) {
+    @shared dfloat s_D[p_Nq][p_Nq];
+    @shared dfloat s_Fr[p_Nq][p_Nq][p_Nq];
+    @shared dfloat s_Fs[p_Nq][p_Nq][p_Nq];
+    @shared dfloat s_Ft[p_Nq][p_Nq][p_Nq];
+
+    for (int j = 0; j < p_Nq; ++j; @inner(1)) {
+      for (int i = 0; i < p_Nq; ++i; @inner(0)) {
+        s_D[j][i] = D[j * p_Nq + i];
+        for (int k = 0; k < p_Nq; ++k) {
+          const dlong id = e * p_Np + k * p_Nfp + j * p_Nq + i;
+          const dlong gid = e * p_Np * p_Nvgeo + k * p_Nfp + j * p_Nq + i;
+          const dfloat JW = vgeo[gid + p_JWID * p_Np];
+          const dfloat Fx = avFlux[id + (3 * b + 0) * offset];
+          const dfloat Fy = avFlux[id + (3 * b + 1) * offset];
+          const dfloat Fz = avFlux[id + (3 * b + 2) * offset];
+          s_Fr[k][j][i] =
+              JW * (vgeo[gid + p_RXID * p_Np] * Fx + vgeo[gid + p_RYID * p_Np] * Fy + vgeo[gid + p_RZID * p_Np] * Fz);
+          s_Fs[k][j][i] =
+              JW * (vgeo[gid + p_SXID * p_Np] * Fx + vgeo[gid + p_SYID * p_Np] * Fy + vgeo[gid + p_SZID * p_Np] * Fz);
+          s_Ft[k][j][i] =
+              JW * (vgeo[gid + p_TXID * p_Np] * Fx + vgeo[gid + p_TYID * p_Np] * Fy + vgeo[gid + p_TZID * p_Np] * Fz);
+        }
+      }
+    }
+
+    @barrier();
+
+    for (int j = 0; j < p_Nq; ++j; @inner(1)) {
+      for (int i = 0; i < p_Nq; ++i; @inner(0)) {
+        const dlong base = e * p_NfacesNfp;
+        for (int k = 0; k < p_Nq; ++k) {
+          const dlong id = e * p_Np + k * p_Nfp + j * p_Nq + i;
+          const dlong gid = e * p_Np * p_Nvgeo + k * p_Nfp + j * p_Nq + i;
+
+          dfloat s = 0;
+          for (int l = 0; l < p_Nq; ++l) {
+            s += s_D[l][i] * s_Fr[k][j][l] + s_D[l][j] * s_Fs[k][l][i] + s_D[l][k] * s_Ft[l][j][i];
+          }
+          dfloat div = -s * vgeo[gid + p_IJWID * p_Np];
+
+          if (k == 0) {
+            div += avDivFace(base + 0 * p_Nfp + i + j * p_Nq, b, faceOffset, sgeo, avFaceM, avFaceP);
+          }
+          if (k == p_Nq - 1) {
+            div += avDivFace(base + 5 * p_Nfp + i + j * p_Nq, b, faceOffset, sgeo, avFaceM, avFaceP);
+          }
+          if (j == 0) {
+            div += avDivFace(base + 1 * p_Nfp + i + k * p_Nq, b, faceOffset, sgeo, avFaceM, avFaceP);
+          }
+          if (j == p_Nq - 1) {
+            div += avDivFace(base + 3 * p_Nfp + i + k * p_Nq, b, faceOffset, sgeo, avFaceM, avFaceP);
+          }
+          if (i == 0) {
+            div += avDivFace(base + 4 * p_Nfp + j + k * p_Nq, b, faceOffset, sgeo, avFaceM, avFaceP);
+          }
+          if (i == p_Nq - 1) {
+            div += avDivFace(base + 2 * p_Nfp + j + k * p_Nq, b, faceOffset, sgeo, avFaceM, avFaceP);
+          }
+
+          rhs[id + b * offset] += div;
+        }
+      }
+    }
+  }
+}
