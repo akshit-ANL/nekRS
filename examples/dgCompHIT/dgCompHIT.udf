@@ -6,11 +6,17 @@
 //
 // Runs with either [DGCOMP] thermo: perfectGas (single component, Y0 not
 // needed) or nasa (the CompNek5000 reference, air as O2/N2 = 0.23/0.77).
+//
+// Restart ([GENERAL] startFrom, see dgComp::restart) continues stat.dat,
+// stat_ref.dat and cons.dat with the original reference scales, read from
+// their header lines. Restart from the last checkpoint: rows past the
+// restart time are not removed.
 
 #include <algorithm>
 #include <cmath>
 #include <fstream>
 #include <iomanip>
+#include <sstream>
 
 #include "dgComp.hpp"
 
@@ -326,7 +332,10 @@ static dfloat volumeAverage(const occa::memory &o_f)
   return integral(o_f) / nrs->meshV->volume;
 }
 
-// Reference scales, set from the initial state (tstep 0)
+// Reference scales, set from the initial state (tstep 0). On restart they
+// are read back from the headers of stat_ref.dat and cons.dat, so the
+// normalized statistics continue those of the original run.
+static bool restarted = false; // UDF_Setup: state from a checkpoint
 static dfloat tau0 = 0;   // lambda/urms
 static dfloat K0 = 0;     // 1.5 urms^2
 static dfloat c0 = 0;     // <a>
@@ -335,6 +344,31 @@ static dfloat Mt0 = 0;    // sqrt(3) urms / c0
 static dfloat Tscale = 0; // (gamma0 - 1) <T> Mt0^2
 static dfloat mass0 = 0;  // integral of rho
 static dfloat energy0 = 0; // integral of rho E
+
+// Numbers after `prefix` on the first line of `file` that starts with it;
+// empty if the file, the line or a number is missing.
+static std::vector<double> headerValues(const std::string &file, const std::string &prefix)
+{
+  std::ifstream f(file);
+  std::string line;
+  while (std::getline(f, line)) {
+    if (line.rfind(prefix, 0) != 0) {
+      continue;
+    }
+    std::istringstream ss(line.substr(prefix.size()));
+    std::vector<double> v;
+    std::string tok;
+    while (ss >> tok) {
+      try {
+        v.push_back(std::stod(tok));
+      } catch (const std::exception &) {
+        return {};
+      }
+    }
+    return v;
+  }
+  return {};
+}
 
 static void checkConservation(double time, int tstep)
 {
@@ -353,9 +387,24 @@ static void checkConservation(double time, int tstep)
   }
 
   if (tstep == 0) {
+    if (restarted) {
+      // keep cons.dat, errors stay relative to the original t = 0 state
+      const auto v = headerValues("cons.dat", "# m0 e0");
+      if (v.size() == 2) {
+        mass0 = v[0];
+        energy0 = v[1];
+      } else {
+        std::cout << "dgCompHIT: WARNING cons.dat has no '# m0 e0' line, conservation errors are relative "
+                     "to the restart state\n";
+      }
+      std::cout << std::setprecision(15) << "dgCompHIT: m0 = " << mass0 << "  e0 = " << energy0
+                << (v.size() == 2 ? "  (from cons.dat)" : "") << std::setprecision(6) << std::endl;
+      return;
+    }
     std::cout << std::setprecision(15) << "dgCompHIT: m0 = " << mass0 << "  e0 = " << energy0
               << std::setprecision(6) << std::endl;
-    std::ofstream empty("cons.dat", std::ios::trunc);
+    std::ofstream f("cons.dat", std::ios::trunc); // rows start at tstep consInterval
+    f << "# m0 e0 " << fortranES(mass0) << fortranES(energy0) << "\n";
     return;
   }
 
@@ -430,6 +479,29 @@ static void hitStatistics(double time, int tstep)
   }
 
   if (platform->comm.mpiRank() != 0) {
+    return;
+  }
+
+  if (tstep == 0 && restarted) {
+    // keep stat.dat and stat_ref.dat; the row at the restart time is already
+    // there when the checkpoint step was a multiple of statInterval
+    const auto v = headerValues("stat_ref.dat", "# scales: K0 tau0 Tscale Mt0 gamma0 c0");
+    if (v.size() == 6) {
+      K0 = v[0];
+      tau0 = v[1];
+      Tscale = v[2];
+      Mt0 = v[3];
+      gamma0 = v[4];
+      c0 = v[5];
+    } else {
+      std::cout << "dgCompHIT: WARNING stat_ref.dat has no '# scales:' line, statistics are normalized "
+                   "by the restart state\n";
+    }
+    std::cout << std::setprecision(10) << "dgCompHIT: restart at t = " << time << ", reference scales"
+              << (v.size() == 6 ? " from stat_ref.dat" : "") << "\n"
+              << "  tau0 = " << tau0 << "  K0 = " << K0 << "  Tscale = " << Tscale << "\n"
+              << "  Mt0 = " << Mt0 << "  gamma0 = " << gamma0 << "  c0 = " << c0 << "\n"
+              << "  now: urms = " << urms << "  Re_lambda = " << ReLambda << std::setprecision(6) << std::endl;
     return;
   }
 
@@ -513,7 +585,9 @@ void UDF_Setup()
 
   dgComp::setup(); // nasa: reads aa/h0/s0/mw.dat from the case directory
 
-  if (platform->options.getArgs("RESTART FILE NAME").empty()) {
+  // [GENERAL] startFrom: state from the checkpoint, else the Fourier-mode IC
+  restarted = dgComp::restart();
+  if (!restarted) {
     const auto offset = nrs->fieldOffset;
 
     const auto modes = readModes("hit_modes.dat");
@@ -537,9 +611,6 @@ void UDF_Setup()
     }
 
     dgComp::setSolution(dgComp::conservedFromPrimitives(vel, p, T, Y));
-  } else {
-    // TODO(M1): restart from rho, u, p, T, Y in the checkpoint
-    nekrsAbort(platform->comm.mpiComm(), EXIT_FAILURE, "%s\n", "dgCompHIT: restart is not implemented yet");
   }
 
   dgComp::addCheckpointFields();
@@ -552,7 +623,8 @@ void UDF_Setup()
 
 void UDF_ExecuteStep(double time, int tstep)
 {
-  // tstep 0: called once after UDF_Setup, sets the reference scales from the IC
+  // tstep 0: called once after UDF_Setup, sets the reference scales from the
+  // IC (on restart: reads them back from stat_ref.dat and cons.dat)
   if (tstep == 0) {
     reportStatistics(time, tstep);
     return;

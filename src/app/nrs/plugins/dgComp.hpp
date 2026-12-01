@@ -45,6 +45,10 @@
 //   positivityLimiter = no    # ifpplim: Zhang-Shu limiter after each SSPRK3 stage
 //                             # (rho, rho Y_k, internal energy, entropy >= s0min);
 //                             # nasa needs s0.dat
+//   s0min = -1.2e3            # optional: entropy bound of the limiter [J/(kg K)]; by default
+//                             # the min of s over the first state set (the restart state
+//                             # after a restart); pin it to the value the first run printed
+//                             # to keep the same bound across restarts
 //   artificialViscosity = no  # ifavisc: entropy viscosity (entrovisc.f), BR1 grad U
 //                             # times enmu on every conserved field, zero AV flux at
 //                             # boundaries; needs N >= 2; nasa needs s0.dat
@@ -187,6 +191,32 @@ occa::memory computeTransport();
 // With nspec = 1 no mass fraction is written (Y = 1).
 // The mapping is printed at setup.
 void addCheckpointFields(const std::vector<std::string> &speciesNames = {});
+
+// Restart from a checkpoint written with addCheckpointFields. Returns false
+// when [GENERAL] startFrom is not set (set the initial condition then);
+// otherwise reads the state, calls setSolution and returns true:
+//
+//   if (!dgComp::restart()) {
+//     dgComp::setSolution(dgComp::conservedFromPrimitives(vel, p, T));
+//   }
+//
+// Call after setup(), with the same speciesNames as addCheckpointFields.
+// Reads velocity, temperature, density and Y_k (field names as listed for
+// addCheckpointFields; adios for a .bp file, else nek .fld) and rebuilds
+// rho u, rho E(T, Y, u) and rho Y_k from the stored density; pressure is
+// only compared against rho R T / W and the max relative difference printed.
+// startFrom = file+step=N picks the step of an adios file; time= and int
+// behave as in nekRS, a field selection is ignored. Only the first file of a
+// list is read. nekRS has already set the start time from the file.
+// Not carried across a restart:
+//   - FP32 checkpoints (checkpointPrecision = 32, the nekRS default) lose
+//     ~1e-7 of the state; use checkpointPrecision = 64 for restart files.
+//     A p difference above 1e-10 is reported as a warning.
+//   - The limiter's s0min is recomputed from the restart state unless
+//     [DGCOMP] s0min is set.
+//   - The entropy-viscosity d(rho s)/dt history starts over (the first step
+//     after a restart is treated like the first step of a run).
+bool restart(const std::vector<std::string> &speciesNames = {});
 
 // Boundary data for inflow and outflow faces, set once after setup().
 // The callback is called before every RHS evaluation (each SSPRK3 stage, at

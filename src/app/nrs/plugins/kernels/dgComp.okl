@@ -192,6 +192,48 @@
   }
 }
 
+// Conserved variables from (rho, velocity, T, Y), for restart: the checkpoint
+// carries rho, so rho*u and rho*Y_k are rebuilt exactly and p is only used
+// as a consistency check on the host (dgComp::restart).
+@kernel void dgConservedRho(const dlong N,
+                            const dlong offset,
+                            @ restrict const dfloat *bi,
+                            @ restrict const dfloat *rhoIn,
+                            @ restrict const dfloat *vel,
+                            @ restrict const dfloat *temp,
+                            @ restrict const dfloat *Y,
+                            @ restrict dfloat *U)
+{
+  for (dlong n = 0; n < N; ++n; @tile(p_blockSize, @outer, @inner)) {
+    if (n < N) {
+      const dfloat T = temp[n];
+      const dfloat rho = rhoIn[n];
+
+      dfloat intE = 0;
+      for (int k = 0; k < p_Nspec; k++) {
+        dfloat uk = bi[k * (p_Npa + 1) + p_Npa];
+        for (int c = p_Npa - 1; c >= 0; c--) {
+          uk = uk * T + bi[k * (p_Npa + 1) + c];
+        }
+        intE += Y[n + k * offset] * uk;
+      }
+
+      const dfloat u = vel[n + 0 * offset];
+      const dfloat v = vel[n + 1 * offset];
+      const dfloat w = vel[n + 2 * offset];
+      const dfloat totE = intE + 0.5 * (u * u + v * v + w * w);
+
+      U[n + 0 * offset] = rho * u;
+      U[n + 1 * offset] = rho * v;
+      U[n + 2 * offset] = rho * w;
+      U[n + 3 * offset] = rho * totE;
+      for (int k = 0; k < p_Nspec; k++) {
+        U[n + (4 + k) * offset] = rho * Y[n + k * offset];
+      }
+    }
+  }
+}
+
 // Copy volume values to the element's own face nodes (the "M" side).
 @kernel void dgTraceGather(const dlong Nelements,
                            const dlong offset,

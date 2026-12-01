@@ -11,6 +11,8 @@ endTime = 5e-7             # ~4.51 tau0
 checkpointControl = simulationTime
 checkpointInterval = 5e-8
 checkpointEngine = adios   # named fields (density, Y_O2, Y_N2); nek -> .fld with S01, S02, ...
+checkpointPrecision = 64   # restart files; FP32 restarts with ~1e-7 relative errors
+#startFrom = "<checkpoint>.bp+step=<n>"   # restart (dgComp::restart, see README.md)
 
 [FLUID VELOCITY]
 solver = none              # dgComp owns the state; nekRS only writes checkpoints

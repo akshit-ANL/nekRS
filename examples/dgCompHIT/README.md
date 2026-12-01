@@ -162,3 +162,14 @@ With `checkpointEngine = nek` (the nekRS default) the run writes `.fld` files in
 If `species` is left out, the mass fractions are named `Y_00`, `Y_01`, ...
 
 With `thermo = perfectGas` there is one component, so no mass fraction is written; the scalars are density only.
+
+The par file sets `checkpointPrecision = 64`, so the checkpoints can be used for restart.
+
+## Restart
+
+Set `startFrom` in `[GENERAL]` to a checkpoint (for ADIOS, `"<name>.bp+step=<n>"`). `dgComp::restart()` reads velocity, temperature, density and the mass fractions, rebuilds the conserved state from the stored density, and continues from the time in the file; the udf skips the Fourier-mode IC.
+
+- Pressure is only compared with the rebuilt state. The plugin prints the relative difference and warns above 1e-10, which means an FP32 file (`checkpointPrecision = 32`, the nekRS default) or different thermo data.
+- The statistics continue in the same files with the original reference scales: on restart the udf reads tau0, K0, Tscale, Mt0, gamma0 and c0 from the `# scales:` line of `stat_ref.dat`, and m0, e0 from the `# m0 e0` line of `cons.dat`, instead of truncating the files. If a line is missing, it warns and uses the restart state.
+- Restart from the last checkpoint, in the run directory of the first run. Rows the first run wrote after the checkpoint time stay in the files.
+- `cons.dat` files written before restart support have no `# m0 e0` line.

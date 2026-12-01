@@ -45,7 +45,7 @@ Case-specific code from `base.usr` (initial condition, statistics, boundary data
 | `R_u = 8.3144598` | `Ru` in `dgComp.cpp`, `p_Ru` in kernels (same value) |
 | `rho, ux/uy/uz, pr, temp1, gamma, aspd, dgeh, wmean, Yi` (`comp_vars*`) | primitives `o_primv`, indices `dgComp::prim::RHO, U, V, W, P, T, GAMMA, ASPD, H, WMEAN, Y0+k`, kernel defines `p_PRHO`.. |
 | `bi, aa, h0, s0, mw` (`comp_vars11`, `comp_vars2`) | `o_bi`, `o_aa`, `o_mw`, `o_s0` (device), `dgComp::thermo_t` (host) |
-| `s0min` (`compvar.f`, set once on the first call) | `s0min` in `dgComp.cpp`, set at the first `setSolution` (positivity limiter only) |
+| `s0min` (`compvar.f`, set once on the first call) | `s0min` in `dgComp.cpp`, set at the first `setSolution` (positivity limiter only), or pinned with `[DGCOMP] s0min` (to keep the bound across a restart) |
 | `*f` (own trace) and `*pi` (self + neighbour) face arrays (`comp_flux2/3`, `comp_temp1`) | `o_faceM`, `o_faceP`, `p_Ntrace = Neq + Nprim` fields of stride `faceOffset` |
 | `ifviscous, ifavisc, ifsplitchem, ifclip, ifpplim, ifIntLLFfull, ifVolEC` (`comp_flags*`) | `opt` struct in `dgComp.cpp`, filled from the `[DGCOMP]` par section (`viscous`, `artificialViscosity`, `splitChemistry`, `clip`, `positivityLimiter`, `fullInterfaceLLF`, `volumeFlux = kep / ec`) |
 | `uparam(1..5)` | `[DGCOMP] dtChem, avCstar, avCmax, avP, riemannSolver` (`llf, hll, hllc, hllcBlend` = 0..3) |
@@ -231,7 +231,7 @@ Names without a file are in `dgComp.cpp` (host) or in one of the `kernels/dgComp
 Deviations of the entropy viscosity from `entrovisc.f`:
 - **B-08 fixed.** The 3D smoothing uses the -z neighbour for the 6th term; the Fortran (`entrovisc.f:319`) reads +z twice.
 - **maxSt ≤ 0.** When rho s is constant in every element (uniform flow, e.g. the first steps away from a shock), maxSt = 0 and the Fortran divides by zero. Here enmutmp = 0 then.
-- **rho s history.** rhoS1 and rhoS2 are rho s at the start of this step and the previous one, set in `dgComp::step`; every SSPRK3 stage compares its own rho s with them using the full dt, as the Fortran does. The step counter starts at 1 in each run (no restart yet), so the first step is first order.
+- **rho s history.** rhoS1 and rhoS2 are rho s at the start of this step and the previous one, set in `dgComp::step`; every SSPRK3 stage compares its own rho s with them using the full dt, as the Fortran does. The step counter starts at 1 in each run, restarts included (the history is not in the checkpoint), so the first step of every run is first order.
 - **Weak divergence.** Same exact-quadrature weak form as `dgViscDivHex3D` (T-31), which equals the Fortran `divQ_weak` on GLL nodes.
 - **div u for thta.** From the BR1-lifted velocity gradient on the primitive trace, the gradient `eval_dudx` computes. d(rho s u)/dx is the element-local strong derivative without lift (`opdiv`/`bm1`), as in the Fortran.
 
@@ -256,6 +256,7 @@ Deviations of the entropy viscosity from `entrovisc.f`:
 | `dxm1` | `mesh->o_D` |
 | `glsc2(f, bm1, n)`, `volvm1` | `platform->linAlg->innerProd(N, mesh->o_LMM, f)`, `mesh->volume` |
 | `outpost`, `.fld` writer | nekRS checkpoint; `dgComp::addCheckpointFields` registers ρ and Y_k (ADIOS names or `scalarNN`) |
+| restart (`.fld` read in `useric`) | `dgComp::restart()`: `iofld` read of velocity, pressure, temperature, ρ, Y_k from `RESTART FILE NAME`; `dgConservedRho` rebuilds U from ρ; p is checked against the rebuilt state (FP32 warning). T-21 |
 
 ## 4. base.usr (compHIT) → dgCompHIT.udf
 
@@ -272,6 +273,7 @@ Deviations of the entropy viscosity from `entrovisc.f`:
 | `calc_stat` (stat.dat) | `hitStatistics` | ported |
 | `hit_ref_stat` (stat_ref.dat) | `hitStatistics` | ported |
 | `check_cons` (cons.dat) | `checkConservation` | ported |
+| (restart) | `dgComp::restart()` in `UDF_Setup`; reference scales and m0, e0 read back from the `# scales:` line of stat_ref.dat and the `# m0 e0` line of cons.dat | written (T-21) |
 | `post_inst`, `get_xyzpts` | — | todo (post-processing) |
 | `uservp`, `userf`, `userq`, `userbc` | — | n/a (the DG path does not call them) |
 | `userbc_comp` | — | n/a (periodic box). Cases with boundaries pass `dgComp::setBoundaryData`; see `dgCompDMR3D.udf` |

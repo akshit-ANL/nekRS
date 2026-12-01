@@ -11,6 +11,8 @@ endTime = 0.2
 
 checkpointControl = simulationTime
 checkpointInterval = 0.02  # dmr2d writeInterval
+checkpointPrecision = 64   # restart files; FP32 restarts with ~1e-7 relative errors
+#startFrom = "<checkpoint file>"   # restart (dgComp::restart, see README.md)
 
 [FLUID VELOCITY]
 solver = none              # dgComp owns the state; nekRS only writes checkpoints

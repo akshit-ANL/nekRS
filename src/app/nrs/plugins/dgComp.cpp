@@ -19,10 +19,10 @@
 // or Cantera-fit (mixture-averaged) transport, SSPRK3 and the wave-speed
 // reduction, boundary conditions (compbc.f types, inviscid and BR1), the
 // Zhang-Shu positivity limiter after each SSPRK3 stage, and entropy-viscosity
-// artificial viscosity. The device code is in kernels/dgComp*.okl, one kernel
-// request per file (see buildKernel), with shared helpers in
-// kernels/dgCompCommon.okl.hpp.
-// Not yet: chemistry, restart, adaptive dt.
+// artificial viscosity, and restart from a checkpoint (dgComp::restart).
+// The device code is in kernels/dgComp*.okl, one kernel request per file
+// (see buildKernel), with shared helpers in kernels/dgCompCommon.okl.hpp.
+// Not yet: chemistry, adaptive dt.
 // See doc/dg/ROADMAP.md.
 
 namespace
@@ -99,7 +99,8 @@ occa::memory o_mw; // molecular weight
 occa::memory o_s0; // entropy at 298.15 K, 101325 Pa (limiter and AV)
 
 // positivity limiter: global min of the entropy at the first setSolution
-// (compvar.f s0min)
+// (compvar.f s0min), or [DGCOMP] s0min when set (keeps the bound of the
+// original run across a restart)
 dfloat s0min = 0;
 bool s0minSet = false;
 
@@ -140,6 +141,7 @@ dfloat avDt = 0;  // dt of the current step
 // kernels, grouped by .okl file (see buildKernel)
 occa::kernel primitivesKernel; // dgComp
 occa::kernel conservedKernel;
+occa::kernel conservedRhoKernel;
 occa::kernel traceGatherKernel;
 occa::kernel ssprkStageKernel;
 occa::kernel waveSpeedKernel;
@@ -260,6 +262,20 @@ void readOptions()
   platform->par->extract("dgcomp", "avcmax", opt.avCmax);
   platform->par->extract("dgcomp", "avp", opt.avP);
 
+  // limiter entropy bound; without it setSolution takes the min over the
+  // first state set, which after a restart is the restart state
+  if (platform->par->extract("dgcomp", "s0min", s0min)) {
+    nekrsCheck(!std::isfinite(s0min),
+               platform->comm.mpiComm(),
+               EXIT_FAILURE,
+               "%s\n",
+               "[DGCOMP] s0min must be a finite number");
+    s0minSet = true;
+    if (platform->comm.mpiRank() == 0 && opt.positivityLimiter) {
+      printf("dgComp: positivity limiter s0min=%.17g J/(kg K) from [DGCOMP] s0min\n", s0min);
+    }
+  }
+
   nekrsCheck(opt.reacting && opt.dtChem <= 0,
              platform->comm.mpiComm(),
              EXIT_FAILURE,
@@ -283,6 +299,44 @@ std::vector<std::string> speciesNamesFromPar()
     names.push_back(s);
   }
   return names;
+}
+
+// Checkpoint field names of the scalars, density first, then one mass
+// fraction per species (none for nspec = 1, where Y = 1). named = true gives
+// the adios names (density, Y_<species>), false the .fld names (scalar00,
+// scalar01, ...). Used by addCheckpointFields and restart, so both agree.
+// Each entry is {field name, label, prim index}.
+struct checkpointScalar {
+  std::string field;
+  std::string label;
+  int prim;
+};
+
+std::vector<checkpointScalar> checkpointScalars(const std::vector<std::string> &speciesNames, bool named)
+{
+  const int nY = (nspec == 1) ? 0 : nspec;
+
+  auto names = speciesNames.empty() ? speciesNamesFromPar() : speciesNames;
+  if (names.empty()) {
+    for (int k = 0; k < nY; k++) {
+      names.push_back(scalarDigitStr(k));
+    }
+  }
+  nekrsCheck(nY > 0 && names.size() != static_cast<size_t>(nspec),
+             platform->comm.mpiComm(),
+             EXIT_FAILURE,
+             "dgComp: %zu species names given, nspec = %d\n",
+             names.size(),
+             nspec);
+
+  std::vector<checkpointScalar> scalars = {{"", "density", dgComp::prim::RHO}};
+  for (int k = 0; k < nY; k++) {
+    scalars.push_back({"", "Y_" + names[k], dgComp::prim::Y0 + k});
+  }
+  for (int i = 0; i < static_cast<int>(scalars.size()); i++) {
+    scalars[i].field = named ? scalars[i].label : "scalar" + scalarDigitStr(i);
+  }
+  return scalars;
 }
 
 const char *bcName(int type)
@@ -770,6 +824,7 @@ void dgComp::buildKernel(occa::properties kernelInfo)
 
   primitivesKernel = buildKernel("dgPrimitives", "dgComp");
   conservedKernel = buildKernel("dgConserved", "dgComp");
+  conservedRhoKernel = buildKernel("dgConservedRho", "dgComp");
   traceGatherKernel = buildKernel("dgTraceGather", "dgComp");
   ssprkStageKernel = buildKernel("dgSSPRKStage", "dgComp");
   waveSpeedKernel = buildKernel("dgWaveSpeed", "dgComp");
@@ -1160,7 +1215,7 @@ void dgComp::setSolution(const std::vector<dfloat> &U)
                "dgComp: s0min = %g is not finite (rho, T or Y not positive in the initial state?)\n",
                s0min);
     if (platform->comm.mpiRank() == 0) {
-      printf("dgComp: positivity limiter s0min=%.10g J/(kg K)\n", s0min);
+      printf("dgComp: positivity limiter s0min=%.17g J/(kg K)\n", s0min);
     }
   }
 
@@ -1205,6 +1260,155 @@ std::vector<dfloat> dgComp::conservedFromPrimitives(const std::vector<dfloat> &v
   std::vector<dfloat> U(nEq * fieldOffset, 0.0);
   o_Utmp.copyTo(U.data(), U.size());
   return U;
+}
+
+bool dgComp::restart(const std::vector<std::string> &speciesNames)
+{
+  checkReady("restart");
+
+  std::vector<std::string> list;
+  platform->options.getArgs("RESTART FILE NAME", list, ",");
+  if (list.empty() || list[0].empty()) {
+    return false;
+  }
+
+  const bool rank0 = platform->comm.mpiRank() == 0;
+  if (list.size() > 1 && rank0) {
+    printf("dgComp::restart: warning: %zu restart files given, the state is read from the first only\n",
+           list.size());
+  }
+
+  // file+step=N+time=T+int+<fields>, parsed as nrs_t::restartFromFiles does.
+  // nekRS has already set the start time from the file (or time=); a field
+  // selection is ignored, the whole state is always read.
+  auto options = serializeString(list[0], '+');
+  const auto fileName = options[0];
+  int step = -1;
+  bool interpolate = false;
+  for (size_t i = 1; i < options.size(); i++) {
+    const auto o = lowerCase(options[i]);
+    if (o.find("step") != std::string::npos) {
+      step = std::stoi(serializeString(o, '=').at(1));
+    } else if (o.find("time") != std::string::npos) {
+      continue;
+    } else if (o.find("int") != std::string::npos) {
+      interpolate = true;
+    }
+  }
+
+  const std::string bp = ".bp";
+  const bool endsWithBp =
+      fileName.size() >= bp.size() && fileName.compare(fileName.size() - bp.size(), bp.size(), bp) == 0;
+  // same engine choice as restartFromFiles; adios files carry the named fields
+  const bool named = endsWithBp || platform->options.compareArgs("CHECKPOINT ENGINE", "ADIOS");
+  auto io = iofldFactory::create(endsWithBp ? "adios" : "");
+  io->open(mesh, iofld::mode::read, fileName, step);
+
+  const auto available = io->availableVariables();
+  auto isAvailable = [&](const std::string &name) {
+    return std::find(available.begin(), available.end(), name) != available.end();
+  };
+
+  const auto scalars = checkpointScalars(speciesNames, named);
+  std::string missing;
+  for (const std::string name : {"velocity", "pressure", "temperature"}) {
+    if (!isAvailable(name)) {
+      missing += " " + name;
+    }
+  }
+  for (const auto &s : scalars) {
+    if (!isAvailable(s.field)) {
+      missing += " " + s.field + (s.field == s.label ? "" : " (" + s.label + ")");
+    }
+  }
+  nekrsCheck(!missing.empty(),
+             platform->comm.mpiComm(),
+             EXIT_FAILURE,
+             "dgComp::restart: %s lacks%s (write it with dgComp::addCheckpointFields)\n",
+             fileName.c_str(),
+             missing.c_str());
+
+  const auto Nlocal = mesh->Nlocal;
+  auto o_vel = platform->device.malloc<dfloat>(3 * fieldOffset);
+  auto o_p = platform->device.malloc<dfloat>(fieldOffset);
+  auto o_T = platform->device.malloc<dfloat>(fieldOffset);
+  auto o_rho = platform->device.malloc<dfloat>(fieldOffset);
+  auto o_Y = platform->device.malloc<dfloat>(nspec * fieldOffset);
+
+  double time = -1;
+  io->addVariable("time", time);
+  io->addVariable("velocity",
+                  std::vector<occa::memory>{o_vel.slice(0 * fieldOffset, Nlocal),
+                                            o_vel.slice(1 * fieldOffset, Nlocal),
+                                            o_vel.slice(2 * fieldOffset, Nlocal)});
+  io->addVariable("pressure", std::vector<occa::memory>{o_p.slice(0, Nlocal)});
+  io->addVariable("temperature", std::vector<occa::memory>{o_T.slice(0, Nlocal)});
+  for (int i = 0; i < static_cast<int>(scalars.size()); i++) {
+    // scalars[0] is density, scalars[1 + k] is Y_k
+    auto o_dst = (i == 0) ? o_rho.slice(0, Nlocal) : o_Y.slice((i - 1) * fieldOffset, Nlocal);
+    io->addVariable(scalars[i].field, std::vector<occa::memory>{o_dst});
+  }
+  if (interpolate) {
+    io->readAttribute("interpolate", "true");
+  }
+  io->process();
+  io->close();
+
+  if (nspec == 1) {
+    platform->linAlg->fill(Nlocal, 1.0, o_Y);
+  }
+
+  const auto comm = platform->comm.mpiComm();
+  const dfloat rhoMin = platform->linAlg->min(Nlocal, o_rho, comm);
+  const dfloat TMin = platform->linAlg->min(Nlocal, o_T, comm);
+  nekrsCheck(!(rhoMin > 0) || !(TMin > 0),
+             comm,
+             EXIT_FAILURE,
+             "dgComp::restart: %s has min(density) = %g, min(temperature) = %g\n",
+             fileName.c_str(),
+             rhoMin,
+             TMin);
+
+  // rho u, rho E(T, Y, u), rho Y_k from the stored rho, so mass and momentum
+  // come back exactly; p is only checked below
+  auto o_Utmp = platform->device.malloc<dfloat>(nEq * fieldOffset);
+  conservedRhoKernel(Nlocal, fieldOffset, o_bi, o_rho, o_vel, o_T, o_Y, o_Utmp);
+  std::vector<dfloat> U(nEq * fieldOffset, 0.0);
+  o_Utmp.copyTo(U.data(), U.size());
+  const bool s0minPinned = s0minSet; // [DGCOMP] s0min
+  setSolution(U);
+
+  // p was written as rho R T / W from the same primitives, so with an FP64
+  // checkpoint and the same thermo it comes back to roundoff. FP32 files
+  // (checkpointPrecision = 32, the default) show ~1e-7 and have already lost
+  // that much of the state.
+  const dfloat pErr = platform->linAlg->maxRelativeError(Nlocal,
+                                                         1,
+                                                         fieldOffset,
+                                                         0.0,
+                                                         o_primv.slice(prim::P * fieldOffset, Nlocal),
+                                                         o_p,
+                                                         comm);
+  if (rank0) {
+    printf("dgComp::restart: state from %s (t = %.10g), max |p - p_file|/p_file = %.3e\n",
+           fileName.c_str(),
+           time,
+           pErr);
+    if (pErr > 1e-10) {
+      printf("dgComp::restart: warning: p differs from the file by more than roundoff, so the file is FP32 "
+             "or was written with other thermo data; use checkpointPrecision = 64 for restart files\n");
+    }
+    if (opt.positivityLimiter && !s0minPinned) {
+      printf("dgComp::restart: note: s0min was taken from the restart state; set [DGCOMP] s0min to the "
+             "value the first run printed to keep its bound\n");
+    }
+    if (opt.artificialViscosity) {
+      printf("dgComp::restart: note: the entropy-viscosity d(rho s)/dt history restarts, as in the first "
+             "step of a new run\n");
+    }
+  }
+
+  return true;
 }
 
 void dgComp::computePrimitives()
@@ -1289,31 +1493,17 @@ void dgComp::addCheckpointFields(const std::vector<std::string> &speciesNames)
     return;
   }
 
-  // single component: Y = 1 everywhere, not worth writing
-  const int nY = (nspec == 1) ? 0 : nspec;
-
-  auto names = speciesNames.empty() ? speciesNamesFromPar() : speciesNames;
-  if (names.empty()) {
-    for (int k = 0; k < nY; k++) {
-      names.push_back(scalarDigitStr(k));
-    }
-  }
-  nekrsCheck(nY > 0 && names.size() != static_cast<size_t>(nspec),
-             platform->comm.mpiComm(),
-             EXIT_FAILURE,
-             "dgComp: %zu species names given, nspec = %d\n",
-             names.size(),
-             nspec);
-
   // The nek (.fld) writer only accepts velocity/pressure/temperature and
   // scalarNN, so named fields need checkpointEngine = adios.
   const bool namedFields = platform->options.compareArgs("CHECKPOINT ENGINE", "ADIOS");
-  nekrsCheck(!namedFields && nY + 1 > NSCALAR_MAX,
+  // density, then the mass fractions (none for nspec = 1, Y = 1 everywhere)
+  const auto scalars = checkpointScalars(speciesNames, namedFields);
+  nekrsCheck(!namedFields && static_cast<int>(scalars.size()) > NSCALAR_MAX,
              platform->comm.mpiComm(),
              EXIT_FAILURE,
              "dgComp: density + %d mass fractions exceed the %d scalars of the .fld format, use "
              "checkpointEngine = adios\n",
-             nY,
+             static_cast<int>(scalars.size()) - 1,
              NSCALAR_MAX);
 
   auto slice = [](int f) {
@@ -1331,19 +1521,12 @@ void dgComp::addCheckpointFields(const std::vector<std::string> &speciesNames)
   }
   _nrs->addUserCheckpointField("temperature", {slice(prim::T)});
 
-  // scalar fields: density, then one mass fraction per species
-  std::vector<std::pair<std::string, int>> scalars = {{"density", prim::RHO}};
-  for (int k = 0; k < nY; k++) {
-    scalars.push_back({"Y_" + names[k], prim::Y0 + k});
-  }
-
   std::ostringstream map;
   for (int i = 0; i < static_cast<int>(scalars.size()); i++) {
-    const auto &[label, field] = scalars[i];
-    const auto fieldName = namedFields ? label : "scalar" + scalarDigitStr(i);
-    _nrs->addUserCheckpointField(fieldName, {slice(field)});
+    const auto &s = scalars[i];
+    _nrs->addUserCheckpointField(s.field, {slice(s.prim)});
     // ParaView's Nek5000 reader shows scalarNN as S<NN+1>
-    map << "\n  " << (namedFields ? label : "S" + scalarDigitStr(i + 1) + " = " + label);
+    map << "\n  " << (namedFields ? s.label : "S" + scalarDigitStr(i + 1) + " = " + s.label);
   }
 
   if (platform->comm.mpiRank() == 0) {

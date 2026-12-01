@@ -16,7 +16,7 @@ It is the first dgComp case with real (non-periodic) boundaries: inflow, outflow
 - The inflow data is the exact moving-shock state at each stage time. It is computed on the GPU by `dmrState` in `dgCompDMR3D.oudf`, which the udf includes inside `#ifdef __okl__`. The same kernel writes the initial condition.
 - **Positivity limiter and entropy viscosity on, as in dmr2d.** Without either, Mach 10 lost positivity near the shock within a few steps: the first run aborted at step 5 with `Unreasonable FLUID CFL (value: inf)`. `positivityLimiter = yes` (Zhang-Shu, after every SSPRK3 stage) keeps rho, rho e and rho (s - s0min) positive at every node, but it does not damp the oscillations at the shock. `artificialViscosity = yes` adds the entropy viscosity of `entrovisc.f` with the dmr2d constants (`avCstar = 1`, `avCmax = 0.3`, `avP = 0.7`, userparam02-04). Set `artificialViscosity = no` to see the limiter alone.
 - No CFL control: dt is fixed. With Ms = 10 the post-shock |u| + a is 8.25 + 4.52 = 12.8, so dt = 5e-5 gives dt (|u| + a) N / h = 0.05 (h = 1/24, N = 3), as in dmr2d. The udf prints max(|u| + a) at startup, and min(rho), min(p), max(|u| + a) and, with AV, max(enmu) for steps 1-20, every 100 steps, and at any step where min(rho) or min(p) is not positive.
-- No restart yet: the udf aborts when a restart file is given.
+- Restart: `[GENERAL] startFrom` (see [Restart](#restart)). Written, the restart-vs-continuous check is pending.
 
 ### Differences from dmr2d
 
@@ -101,3 +101,16 @@ The par file uses the nekRS default `checkpointEngine = nek`, so the run writes 
 To compare with dmr2d, plot density at t = 0.2 on a z slice, over [0,3] x [0,1] as Woodward & Colella do. The Mach stem, the triple point and the slip line should match the dmr2d run with the same Mach number and fluxes. Both runs have AV and the limiter; the AV smoothing differs slightly (see the table above).
 
 When the limiter is on, the plugin prints `dgComp: positivity limiter s0min=...` at startup: the minimum entropy of the initial state, which the limiter keeps rho (s - s0min) above.
+
+## Restart
+
+Set `startFrom` in `[GENERAL]` to a checkpoint file. `dgComp::restart()` reads velocity, temperature and density from it, rebuilds the conserved state from the stored density, and continues from the time in the file; the udf skips the shock initial condition. Pressure is only compared with the rebuilt state:
+
+```
+dgComp::restart: state from <file> (t = 0.02), max |p - p_file|/p_file = <roundoff with FP64>
+```
+
+- **Write the checkpoints in FP64** (`checkpointPrecision = 64`, set in the par file). nekRS writes FP32 by default, which drops the state to about 1e-7 relative. The plugin warns when p differs by more than 1e-10.
+- **s0min.** Without a pin, the limiter takes s0min from the restart state, which can be higher than the original bound. To keep the bound of the first run, copy the `s0min=` value it printed into `[DGCOMP] s0min = ...`.
+- **Entropy viscosity.** The d(rho s)/dt history is not in the checkpoint, so the first step after a restart is first order, as step 1 of a new run. The restarted run differs from a continuous one by that one step.
+- To check a restart: run to t = 0.02, restart from that checkpoint with the same `endTime`, and compare the density at t = 0.04 with the continuous run.
