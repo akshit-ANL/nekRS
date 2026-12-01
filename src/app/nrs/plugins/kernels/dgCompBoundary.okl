@@ -1,0 +1,152 @@
+// dgComp boundary conditions (port of CompNek5000 compbc.f): the ghost state
+// for the inviscid trace and the BR1 viscous boundary flux. The AV boundary
+// flux is dgAVBoundary in dgCompAV.okl.
+//
+// Built from the same kernelInfo as dgComp.okl (request "dgCompBoundary::"),
+// so the defines listed there (including the p_bc* type codes) and the
+// helpers of dgCompCommon.okl.hpp are available.
+
+// Ghost state at boundary trace nodes, port of compbc.f (compbc_inv). Runs
+// after the face exchange, which leaves boundary nodes unpaired; writes
+// faceP = faceM + ghost in all p_Ntrace fields so every interface kernel
+// reads the ghost as the P state. The ghost keeps the interior gamma, as in
+// the Fortran, and rho E = rho h - p.
+//   bcData (stride faceOffset): u, v, w, p, T, Y_k (Y ignored for nspec = 1)
+@kernel void dgBoundaryState(const dlong Ntrace,
+                             const dlong faceOffset,
+                             @ restrict const int *bcType,
+                             @ restrict const dfloat *sgeo,
+                             @ restrict const dfloat *mw,
+                             @ restrict const dfloat *bi,
+                             @ restrict const dfloat *bcData,
+                             @ restrict const dfloat *faceM,
+                             @ restrict dfloat *faceP)
+{
+  for (dlong sk = 0; sk < Ntrace; ++sk; @tile(p_blockSize, @outer, @inner)) {
+    if (sk < Ntrace) {
+      const int type = bcType[sk];
+      if (type > 0) {
+#define trM(fld) faceM[sk + (p_Neq + (fld)) * faceOffset]
+        dfloat rho = trM(p_PRHO);
+        dfloat u = trM(p_PU);
+        dfloat v = trM(p_PV);
+        dfloat w = trM(p_PW);
+        dfloat p = trM(p_PP);
+        dfloat T = trM(p_PT);
+        dfloat h = trM(p_PH);
+        dfloat W = trM(p_PWMEAN);
+        const dfloat gamma = trM(p_PGAMMA);
+        dfloat Y[p_Nspec];
+        for (int k = 0; k < p_Nspec; k++) {
+          Y[k] = trM(p_PY0 + k);
+        }
+#undef trM
+
+        if (type == p_bcWall) {
+          // no-slip: the face average of u is zero
+          u = -u;
+          v = -v;
+          w = -w;
+        } else if (type == p_bcSymmetry) {
+          const dfloat nx = sgeo[sk * p_Nsgeo + p_NXID];
+          const dfloat ny = sgeo[sk * p_Nsgeo + p_NYID];
+          const dfloat nz = sgeo[sk * p_Nsgeo + p_NZID];
+          const dfloat un = u * nx + v * ny + w * nz;
+          u -= 2 * un * nx;
+          v -= 2 * un * ny;
+          w -= 2 * un * nz;
+        } else if (type == p_bcInflow || type == p_bcInflowPInt) {
+          u = bcData[sk + 0 * faceOffset];
+          v = bcData[sk + 1 * faceOffset];
+          w = bcData[sk + 2 * faceOffset];
+          if (type == p_bcInflow) {
+            p = bcData[sk + 3 * faceOffset];
+          }
+          T = bcData[sk + 4 * faceOffset];
+#if p_Nspec > 1
+          for (int k = 0; k < p_Nspec; k++) {
+            Y[k] = bcData[sk + (5 + k) * faceOffset];
+          }
+#else
+          Y[0] = 1;
+#endif
+          // EOS and internal energy, as in dgConserved
+          dfloat wminv = 0;
+          dfloat intE = 0;
+          for (int k = 0; k < p_Nspec; k++) {
+            wminv += Y[k] / mw[k];
+            dfloat uk = bi[k * (p_Npa + 1) + p_Npa];
+            for (int c = p_Npa - 1; c >= 0; c--) {
+              uk = uk * T + bi[k * (p_Npa + 1) + c];
+            }
+            intE += Y[k] * uk;
+          }
+          W = 1 / wminv;
+          rho = p * W / (p_Ru * T);
+          h = intE + 0.5 * (u * u + v * v + w * w) + p / rho;
+        } else if (type == p_bcOutflow) {
+          // user pressure, interior T, W, h and velocity
+          p = bcData[sk + 3 * faceOffset];
+          rho = p * W / (p_Ru * T);
+        }
+        // p_bcOutflowNeumann: ghost = interior
+
+        dfloat g[p_Ntrace];
+        g[0] = rho * u;
+        g[1] = rho * v;
+        g[2] = rho * w;
+        g[3] = rho * h - p;
+        for (int k = 0; k < p_Nspec; k++) {
+          g[4 + k] = rho * Y[k];
+        }
+        g[p_Neq + p_PRHO] = rho;
+        g[p_Neq + p_PU] = u;
+        g[p_Neq + p_PV] = v;
+        g[p_Neq + p_PW] = w;
+        g[p_Neq + p_PP] = p;
+        g[p_Neq + p_PT] = T;
+        g[p_Neq + p_PGAMMA] = gamma;
+        g[p_Neq + p_PASPD] = sqrt(gamma * p / rho);
+        g[p_Neq + p_PH] = h;
+        g[p_Neq + p_PWMEAN] = W;
+        for (int k = 0; k < p_Nspec; k++) {
+          g[p_Neq + p_PY0 + k] = Y[k];
+        }
+
+        for (int f = 0; f < p_Ntrace; f++) {
+          faceP[sk + f * faceOffset] = faceM[sk + f * faceOffset] + g[f];
+        }
+      }
+    }
+  }
+}
+
+// BR1 viscous flux at boundary trace nodes (unpaired by the exchange), in
+// terms of br1DivFace (dgCompCommon.okl.hpp), which returns (vfaceM - vfaceP/2) sJ w/(J w):
+//   momentum rows               vfaceP = 0          -> interior F.n
+//   energy/species, wall, sym   vfaceP = 2 vfaceM   -> zero flux (adiabatic,
+//                                                      impermeable)
+//   energy/species, in/outflow  vfaceP = 0          -> interior F.n
+// The velocity and temperature gradients already include the ghost state
+// through the BR1 gradient lift.
+@kernel void dgViscBoundary(const dlong Ntrace,
+                            const dlong faceOffset,
+                            @ restrict const int *bcType,
+                            @ restrict const dfloat *vfaceM,
+                            @ restrict dfloat *vfaceP)
+{
+  for (dlong sk = 0; sk < Ntrace; ++sk; @tile(p_blockSize, @outer, @inner)) {
+    if (sk < Ntrace) {
+      const int type = bcType[sk];
+      if (type > 0) {
+        const int noFlux = (type == p_bcWall || type == p_bcSymmetry);
+        for (int q = 0; q < 3; q++) {
+          vfaceP[sk + q * faceOffset] = 0;
+        }
+        for (int q = 3; q < p_Nvisc; q++) {
+          vfaceP[sk + q * faceOffset] = noFlux ? 2 * vfaceM[sk + q * faceOffset] : 0;
+        }
+      }
+    }
+  }
+}

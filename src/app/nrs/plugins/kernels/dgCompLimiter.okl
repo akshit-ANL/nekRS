@@ -4,16 +4,13 @@
 //
 // Built from the same kernelInfo as dgComp.okl (request "dgCompLimiter::"),
 // so the same defines are available: p_Nspec, p_Npa, p_Neq, p_Ru,
-// p_perfectGas, p_cv, p_P*. The small thermo helpers are repeated here rather
-// than shared with dgComp.okl through an #include.
+// p_perfectGas, p_cv, p_P*. The entropy (mixtureEntropy) comes from
+// dgCompCommon.okl.hpp.
 //
 // Conserved fields (stride offset): 0..2 rho*u, 3 rho*E, 4.. rho*Y_k.
 
 #define p_limEps 1e-10    // pp_limiter eps2
 #define p_limTiny 1e-20   // |rho Y| below this is set to 0
-#define p_limTref 298.15
-#define p_limPref 101325.0
-#define p_limYmin 1e-16   // partial-pressure floor in the entropy
 #define p_limNewtonTol 1e-8
 #define p_limNewtonMaxIt 1000
 #define p_limNewtonT0 500.0
@@ -68,37 +65,6 @@ dfloat limTemperature(const dfloat *Y, const dfloat intE, const dfloat *bi)
 #endif
 }
 
-// Mixture entropy per unit mass (compvar.f lines 169-181):
-//   s = sum_k Y_k s_k,
-//   s_k = s0_k + aa_k0 ln(T/298.15) - (Ru/W_k) ln(p_k/101325)
-//         + sum_{c=1}^{npa-1} aa_kc (T^c - 298.15^c)/c,
-//   p_k = rho max(1e-16, Y_k) Ru T / W_k.
-// Perfect gas (aa = {cp}, s0 = {0}, W = Ru/R): s = cv ln(p/rho^gamma) + const.
-dfloat limEntropy(const dfloat rho,
-                  const dfloat *Y,
-                  const dfloat T,
-                  const dfloat *mw,
-                  const dfloat *aa,
-                  const dfloat *s0)
-{
-  const dfloat lnT = log(T / p_limTref);
-  dfloat s = 0;
-  for (int k = 0; k < p_Nspec; k++) {
-    const dfloat Rk = p_Ru / mw[k];
-    const dfloat pk = rho * fmax(p_limYmin, Y[k]) * Rk * T;
-    dfloat sk = s0[k] + aa[k * p_Npa] * lnT - Rk * log(pk / p_limPref);
-    dfloat Tc = 1;
-    dfloat Trc = 1;
-    for (int c = 1; c < p_Npa; c++) {
-      Tc *= T;
-      Trc *= p_limTref;
-      sk += aa[k * p_Npa + c] * (Tc - Trc) / c;
-    }
-    s += Y[k] * sk;
-  }
-  return s;
-}
-
 // rho, Y and e from a conserved state q[p_Neq]
 dfloat limDecode(const dfloat *q, dfloat *Y, dfloat *intE)
 {
@@ -140,7 +106,7 @@ dfloat limRS(const dfloat *q,
   dfloat intE;
   const dfloat rho = limDecode(q, Y, &intE);
   const dfloat T = limTemperature(Y, intE, bi);
-  return rho * (limEntropy(rho, Y, T, mw, aa, s0) - s0min);
+  return rho * (mixtureEntropy(rho, Y, T, mw, aa, s0) - s0min);
 }
 
 // Entropy per unit mass at every node, from the primitives (T after the
@@ -160,7 +126,7 @@ dfloat limRS(const dfloat *q,
       for (int k = 0; k < p_Nspec; k++) {
         Y[k] = P[n + (p_PY0 + k) * offset];
       }
-      s[n] = limEntropy(P[n + p_PRHO * offset], Y, P[n + p_PT * offset], mw, aa, s0);
+      s[n] = mixtureEntropy(P[n + p_PRHO * offset], Y, P[n + p_PT * offset], mw, aa, s0);
     }
   }
 }

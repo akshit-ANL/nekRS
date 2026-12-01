@@ -1,0 +1,311 @@
+// dgComp interface flux and surface lift (port of CompNek5000
+// advect.f::advect_interface and riemann.f: LLF, HLL, HLLC, HLLC/HLL blend).
+//
+// Built from the same kernelInfo as dgComp.okl (request "dgCompSurface::"), so
+// the defines listed there and the helpers of dgCompCommon.okl.hpp are
+// available.
+
+// Physical normal flux F(U).n of one state (riemann.f::phys_flux).
+// E is total energy per volume (rho E).
+void physFlux(const dfloat nx,
+              const dfloat ny,
+              const dfloat nz,
+              const dfloat rho,
+              const dfloat u,
+              const dfloat v,
+              const dfloat w,
+              const dfloat p,
+              const dfloat E,
+              const dfloat *Y,
+              dfloat *f)
+{
+  const dfloat un = u * nx + v * ny + w * nz;
+  f[0] = rho * u * un + p * nx;
+  f[1] = rho * v * un + p * ny;
+  f[2] = rho * w * un + p * nz;
+  f[3] = (E + p) * un;
+  for (int s = 0; s < p_Nspec; s++) {
+    f[4 + s] = rho * Y[s] * un;
+  }
+}
+
+// HLL flux (riemann.f::flux_hll); q* are the conserved states.
+void fluxHLL(const dfloat sL,
+             const dfloat sR,
+             const dfloat *fL,
+             const dfloat *fR,
+             const dfloat *qL,
+             const dfloat *qR,
+             dfloat *f)
+{
+  if (sL >= 0) {
+    for (int q = 0; q < p_Neq; q++) {
+      f[q] = fL[q];
+    }
+  } else if (sR <= 0) {
+    for (int q = 0; q < p_Neq; q++) {
+      f[q] = fR[q];
+    }
+  } else {
+    const dfloat inv = 1 / (sR - sL);
+    for (int q = 0; q < p_Neq; q++) {
+      f[q] = (sR * fL[q] - sL * fR[q] + sL * sR * (qR[q] - qL[q])) * inv;
+    }
+  }
+}
+
+// Toro's HLLC flux (riemann.f::flux_hllc).
+void fluxHLLC(const dfloat sL,
+              const dfloat sR,
+              const dfloat nx,
+              const dfloat ny,
+              const dfloat nz,
+              const dfloat rhoL,
+              const dfloat uL,
+              const dfloat vL,
+              const dfloat wL,
+              const dfloat pL,
+              const dfloat EL,
+              const dfloat *YL,
+              const dfloat *fL,
+              const dfloat *qL,
+              const dfloat rhoR,
+              const dfloat uR,
+              const dfloat vR,
+              const dfloat wR,
+              const dfloat pR,
+              const dfloat ER,
+              const dfloat *YR,
+              const dfloat *fR,
+              const dfloat *qR,
+              dfloat *f)
+{
+  if (sL >= 0) {
+    for (int q = 0; q < p_Neq; q++) {
+      f[q] = fL[q];
+    }
+    return;
+  }
+  if (sR <= 0) {
+    for (int q = 0; q < p_Neq; q++) {
+      f[q] = fR[q];
+    }
+    return;
+  }
+
+  const dfloat unL = uL * nx + vL * ny + wL * nz;
+  const dfloat unR = uR * nx + vR * ny + wR * nz;
+  const dfloat sM = (pR - pL + rhoL * unL * (sL - unL) - rhoR * unR * (sR - unR)) /
+                    (rhoL * (sL - unL) - rhoR * (sR - unR));
+
+  const int left = (sM >= 0);
+  const dfloat sK = left ? sL : sR;
+  const dfloat rhoK = left ? rhoL : rhoR;
+  const dfloat uK = left ? uL : uR;
+  const dfloat vK = left ? vL : vR;
+  const dfloat wK = left ? wL : wR;
+  const dfloat pK = left ? pL : pR;
+  const dfloat EK = left ? EL : ER;
+  const dfloat unK = left ? unL : unR;
+  const dfloat *YK = left ? YL : YR;
+  const dfloat *fK = left ? fL : fR;
+  const dfloat *qK = left ? qL : qR;
+
+  const dfloat fac = rhoK * (sK - unK) / (sK - sM);
+  dfloat qs[p_Neq];
+  qs[0] = fac * (uK + (sM - unK) * nx);
+  qs[1] = fac * (vK + (sM - unK) * ny);
+  qs[2] = fac * (wK + (sM - unK) * nz);
+  qs[3] = fac * (EK / rhoK + (sM - unK) * (sM + pK / (rhoK * (sK - unK))));
+  for (int s = 0; s < p_Nspec; s++) {
+    qs[4 + s] = fac * YK[s];
+  }
+
+  for (int q = 0; q < p_Neq; q++) {
+    f[q] = fK[q] + sK * (qs[q] - qK[q]);
+  }
+}
+
+// Interface flux at every trace node, port of advect.f::advect_interface
+// (solver 0, LLF) and riemann.f::advect_interface_riemann (1 HLL, 2 HLLC,
+// 3 HLLC blended into HLL). Same numbering as CompNek5000 userparam05.
+// M = own face state, P = neighbour = faceP - faceM (faceP holds M + P after
+// the gs-add; at boundary nodes dgBoundaryState has set faceP = M + ghost).
+// Writes the lifted contribution with the nekRS sign,
+//   faceFlux = -(F* - F(U_M)).n * sJ w_face / (J w_vol),
+// which the Fortran adds as +(F* - F_M).n area/bm1 to rkRHS (= -dU/dt).
+// LLF: F* = Fnd.n - lambda/2 (U_P - U_M), lambda = max over both sides of
+// a + |u.n| (eval_lmf), and Fnd either the KEP average of the two face states
+// (fullLLF = 0, Fortran default) or (F(U_M) + F(U_P))/2 (fullLLF = 1,
+// ifIntLLFfull).
+@kernel void dgSurfaceFluxHex3D(const dlong Ntrace,
+                                const dlong faceOffset,
+                                const int solver,
+                                const int fullLLF,
+                                const dfloat sw0,
+                                const dfloat sw1,
+                                const dfloat swRho,
+                                @ restrict const dfloat *sgeo,
+                                @ restrict const dfloat *faceM,
+                                @ restrict const dfloat *faceP,
+                                @ restrict dfloat *faceFlux)
+{
+  for (dlong sk = 0; sk < Ntrace; ++sk; @tile(p_blockSize, @outer, @inner)) {
+    if (sk < Ntrace) {
+      const dfloat nx = sgeo[sk * p_Nsgeo + p_NXID];
+      const dfloat ny = sgeo[sk * p_Nsgeo + p_NYID];
+      const dfloat nz = sgeo[sk * p_Nsgeo + p_NZID];
+      const dfloat scale = sgeo[sk * p_Nsgeo + p_WSJID] * sgeo[sk * p_Nsgeo + p_IJWID];
+
+      // conserved states
+      dfloat qM[p_Neq], qP[p_Neq];
+      for (int q = 0; q < p_Neq; q++) {
+        qM[q] = faceM[sk + q * faceOffset];
+        qP[q] = faceP[sk + q * faceOffset] - qM[q];
+      }
+
+#define primM(fld) faceM[sk + (p_Neq + (fld)) * faceOffset]
+#define primP(fld) (faceP[sk + (p_Neq + (fld)) * faceOffset] - primM(fld))
+      const dfloat rhoM = primM(p_PRHO), rhoP = primP(p_PRHO);
+      const dfloat uM = primM(p_PU), uP = primP(p_PU);
+      const dfloat vM = primM(p_PV), vP = primP(p_PV);
+      const dfloat wM = primM(p_PW), wP = primP(p_PW);
+      const dfloat pM = primM(p_PP), pP = primP(p_PP);
+      const dfloat HM = primM(p_PH), HP = primP(p_PH);
+      dfloat YM[p_Nspec], YP[p_Nspec];
+      for (int s = 0; s < p_Nspec; s++) {
+        YM[s] = primM(p_PY0 + s);
+        YP[s] = primP(p_PY0 + s);
+      }
+
+      const dfloat unM = uM * nx + vM * ny + wM * nz;
+      const dfloat unP = uP * nx + vP * ny + wP * nz;
+
+      dfloat fM[p_Neq], fP[p_Neq], fs[p_Neq];
+      physFlux(nx, ny, nz, rhoM, uM, vM, wM, pM, qM[3], YM, fM);
+      physFlux(nx, ny, nz, rhoP, uP, vP, wP, pP, qP[3], YP, fP);
+
+      if (solver == 0) {
+        const dfloat lambda = fmax(primM(p_PASPD) + fabs(unM), primP(p_PASPD) + fabs(unP));
+        if (fullLLF) {
+          for (int q = 0; q < p_Neq; q++) {
+            fs[q] = 0.5 * (fM[q] + fP[q]);
+          }
+        } else {
+          const dfloat uA = 0.5 * (uM + uP);
+          const dfloat vA = 0.5 * (vM + vP);
+          const dfloat wA = 0.5 * (wM + wP);
+          const dfloat pA = 0.5 * (pM + pP);
+          const dfloat mflux = 0.5 * (rhoM + rhoP) * (uA * nx + vA * ny + wA * nz);
+          fs[0] = mflux * uA + pA * nx;
+          fs[1] = mflux * vA + pA * ny;
+          fs[2] = mflux * wA + pA * nz;
+          fs[3] = mflux * 0.5 * (HM + HP);
+          for (int s = 0; s < p_Nspec; s++) {
+            fs[4 + s] = mflux * 0.5 * (YM[s] + YP[s]);
+          }
+        }
+        for (int q = 0; q < p_Neq; q++) {
+          fs[q] -= 0.5 * lambda * (qP[q] - qM[q]);
+        }
+      } else {
+        const dfloat aM = sqrt(primM(p_PGAMMA) * pM / rhoM);
+        const dfloat aP = sqrt(primP(p_PGAMMA) * pP / rhoP);
+
+        // Davis wave speed estimates
+        const dfloat sL = fmin(unM - aM, unP - aP);
+        const dfloat sR = fmax(unM + aM, unP + aP);
+
+        dfloat alpha = 0;
+        if (solver == 1) {
+          alpha = 1;
+        } else if (solver == 3) {
+          const dfloat sp = fabs(pP - pM) / (pP + pM);
+          alpha = fmin(1.0, fmax(0.0, (sp - sw0) / (sw1 - sw0)));
+          if (fabs(unM) / aM < 1 || fabs(unP) / aP < 1) {
+            const dfloat srho = fabs(rhoP - rhoM) / (rhoP + rhoM);
+            alpha *= fmax(0.0, 1 - srho / swRho);
+          }
+        }
+
+        dfloat fhll[p_Neq];
+        if (alpha > 0) {
+          fluxHLL(sL, sR, fM, fP, qM, qP, fhll);
+        }
+        if (alpha < 1) {
+          fluxHLLC(sL, sR, nx, ny, nz,
+                   rhoM, uM, vM, wM, pM, qM[3], YM, fM, qM,
+                   rhoP, uP, vP, wP, pP, qP[3], YP, fP, qP,
+                   fs);
+        }
+        if (alpha >= 1) {
+          for (int q = 0; q < p_Neq; q++) {
+            fs[q] = fhll[q];
+          }
+        } else if (alpha > 0) {
+          for (int q = 0; q < p_Neq; q++) {
+            fs[q] = alpha * fhll[q] + (1 - alpha) * fs[q];
+          }
+        }
+      }
+#undef primM
+#undef primP
+
+      for (int q = 0; q < p_Neq; q++) {
+        faceFlux[sk + q * faceOffset] = -(fs[q] - fM[q]) * scale;
+      }
+    }
+  }
+}
+
+// Add the face contributions from dgSurfaceFluxHex3D to rhs. Thread (i,j)
+// owns the column (i,j,0..Nq-1), so the edge and corner nodes shared by
+// several faces are summed by a single thread (no write races).
+// Face node ordering (meshBasisHex3D.cpp::FaceNodesHex3D):
+//   face 0 (t=-1), 5 (t=+1): n = i + j Nq
+//   face 1 (s=-1), 3 (s=+1): n = i + k Nq
+//   face 4 (r=-1), 2 (r=+1): n = j + k Nq
+@kernel void dgSurfaceLiftHex3D(const dlong Nelements,
+                                const dlong offset,
+                                const dlong faceOffset,
+                                @ restrict const dfloat *faceFlux,
+                                @ restrict dfloat *rhs)
+{
+  for (dlong e = 0; e < Nelements; ++e; @outer(0)) {
+    for (int j = 0; j < p_Nq; ++j; @inner(1)) {
+      for (int i = 0; i < p_Nq; ++i; @inner(0)) {
+        const dlong base = e * p_NfacesNfp;
+        const int onSide = (i == 0 || i == p_Nq - 1 || j == 0 || j == p_Nq - 1);
+        for (int k = 0; k < p_Nq; ++k) {
+          if (!onSide && k != 0 && k != p_Nq - 1) {
+            continue;
+          }
+          const dlong id = e * p_Np + k * p_Nfp + j * p_Nq + i;
+          for (int q = 0; q < p_Neq; q++) {
+            const dfloat *ff = faceFlux + q * faceOffset + base;
+            dfloat s = 0;
+            if (k == 0) {
+              s += ff[0 * p_Nfp + i + j * p_Nq];
+            }
+            if (k == p_Nq - 1) {
+              s += ff[5 * p_Nfp + i + j * p_Nq];
+            }
+            if (j == 0) {
+              s += ff[1 * p_Nfp + i + k * p_Nq];
+            }
+            if (j == p_Nq - 1) {
+              s += ff[3 * p_Nfp + i + k * p_Nq];
+            }
+            if (i == 0) {
+              s += ff[4 * p_Nfp + j + k * p_Nq];
+            }
+            if (i == p_Nq - 1) {
+              s += ff[2 * p_Nfp + j + k * p_Nq];
+            }
+            rhs[id + q * offset] += s;
+          }
+        }
+      }
+    }
+  }
+}

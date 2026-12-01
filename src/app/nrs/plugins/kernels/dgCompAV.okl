@@ -4,8 +4,8 @@
 //
 // Built from the same kernelInfo as dgComp.okl (request "dgCompAV::"), so the
 // same defines are available: p_Nspec, p_Npa, p_Neq, p_Ru, p_P*. The entropy
-// helper is repeated here (as in dgCompLimiter.okl) rather than shared through
-// an #include.
+// (mixtureEntropy) and the BR1 face terms (br1FaceLift, br1DivFace) come from
+// dgCompCommon.okl.hpp.
 //
 // Conserved fields (stride offset): 0..2 rho*u, 3 rho*E, 4.. rho*Y_k.
 // Trace (stride faceOffset): sk = e*p_NfacesNfp + f*p_Nfp + n, conserved
@@ -21,38 +21,8 @@
 //   dgAVBoundary          zero AV face flux on boundary faces
 //   dgAVDivHex3D          weak divergence into rhs row b, one launch per b
 
-#define p_avTref 298.15
-#define p_avPref 101325.0
-#define p_avYmin 1e-16  // partial-pressure floor in the entropy
 #define p_avBeta 0.01   // eval_enmu Beta_i (smaller -> smoother)
 #define p_avEps 1e-15   // eval_enmu eps_i
-
-// Mixture entropy per unit mass (compvar.f lines 169-181), the same formula
-// as limEntropy in dgCompLimiter.okl:
-//   s = sum_k Y_k s_k,
-//   s_k = s0_k + aa_k0 ln(T/298.15) - (Ru/W_k) ln(p_k/101325)
-//         + sum_{c=1}^{npa-1} aa_kc (T^c - 298.15^c)/c,
-//   p_k = rho max(1e-16, Y_k) Ru T / W_k.
-dfloat avEntropy(const dfloat rho, const dfloat *Y, const dfloat T, const dfloat *mw, const dfloat *aa,
-                 const dfloat *s0)
-{
-  const dfloat lnT = log(T / p_avTref);
-  dfloat s = 0;
-  for (int k = 0; k < p_Nspec; k++) {
-    const dfloat Rk = p_Ru / mw[k];
-    const dfloat pk = rho * fmax(p_avYmin, Y[k]) * Rk * T;
-    dfloat sk = s0[k] + aa[k * p_Npa] * lnT - Rk * log(pk / p_avPref);
-    dfloat Tc = 1;
-    dfloat Trc = 1;
-    for (int c = 1; c < p_Npa; c++) {
-      Tc *= T;
-      Trc *= p_avTref;
-      sk += aa[k * p_Npa + c] * (Tc - Trc) / c;
-    }
-    s += Y[k] * sk;
-  }
-  return s;
-}
 
 // rho*s at every node (compvar.f rhoS), from the primitives
 @kernel void dgAVRhoS(const dlong N,
@@ -70,7 +40,7 @@ dfloat avEntropy(const dfloat rho, const dfloat *Y, const dfloat T, const dfloat
         Y[k] = P[n + (p_PY0 + k) * offset];
       }
       const dfloat rho = P[n + p_PRHO * offset];
-      rhoS[n] = rho * avEntropy(rho, Y, P[n + p_PT * offset], mw, aa, s0);
+      rhoS[n] = rho * mixtureEntropy(rho, Y, P[n + p_PT * offset], mw, aa, s0);
     }
   }
 }
@@ -353,16 +323,14 @@ dfloat avDivuLift(const dlong sk, const dlong faceOffset, const dfloat *sgeo, co
 }
 
 // BR1 lift of conserved field b from trace node sk (liftGrad with conspi,
-// consf): gr += n (U_P - U_M)/2 sJ w / (J w).
+// consf): gr += n (U_P - U_M)/2 sJ w / (J w), through br1FaceLift
+// (dgCompCommon.okl.hpp).
 void avGradLift(const dlong sk, const int b, const dlong faceOffset, const dfloat *sgeo, const dfloat *faceM,
                 const dfloat *faceP, dfloat *gr)
 {
   const dlong t = sk + b * faceOffset;
   const dfloat jump = faceP[t] - 2 * faceM[t]; // P - M, faceP = M + P
-  const dfloat c = 0.5 * jump * sgeo[sk * p_Nsgeo + p_WSJID] * sgeo[sk * p_Nsgeo + p_IJWID];
-  gr[0] += c * sgeo[sk * p_Nsgeo + p_NXID];
-  gr[1] += c * sgeo[sk * p_Nsgeo + p_NYID];
-  gr[2] += c * sgeo[sk * p_Nsgeo + p_NZID];
+  br1FaceLift(sk, jump, sgeo, gr);
 }
 
 // F.n at trace node sk, for the face exchange
@@ -503,17 +471,9 @@ void avFaceNormal(const dlong sk, const int b, const dlong faceOffset, const dfl
   }
 }
 
-// central BR1 face flux of field b at trace node sk, as br1DivFace in
-// dgComp.okl: (F_M + F_P)/2 . n_M sJ w / (J w) = (avFaceM - avFaceP/2) sJ w/(J w)
-dfloat avDivFace(const dlong sk, const int b, const dlong faceOffset, const dfloat *sgeo, const dfloat *avFaceM,
-                 const dfloat *avFaceP)
-{
-  return (avFaceM[sk + b * faceOffset] - 0.5 * avFaceP[sk + b * faceOffset]) * sgeo[sk * p_Nsgeo + p_WSJID] *
-         sgeo[sk * p_Nsgeo + p_IJWID];
-}
-
 // Weak-form BR1 divergence of AV flux b (entrovisc.f::divQ_weak), added to
-// rhs row b. Same exact weak form as dgViscDivHex3D in dgComp.okl.
+// rhs row b. Same exact weak form as dgViscDivHex3D in dgCompViscous.okl,
+// with the same face term br1DivFace (dgCompCommon.okl.hpp).
 // One launch per field b.
 @kernel void dgAVDivHex3D(const dlong Nelements,
                           const dlong offset,
@@ -569,22 +529,22 @@ dfloat avDivFace(const dlong sk, const int b, const dlong faceOffset, const dflo
           dfloat div = -s * vgeo[gid + p_IJWID * p_Np];
 
           if (k == 0) {
-            div += avDivFace(base + 0 * p_Nfp + i + j * p_Nq, b, faceOffset, sgeo, avFaceM, avFaceP);
+            div += br1DivFace(base + 0 * p_Nfp + i + j * p_Nq, b, faceOffset, sgeo, avFaceM, avFaceP);
           }
           if (k == p_Nq - 1) {
-            div += avDivFace(base + 5 * p_Nfp + i + j * p_Nq, b, faceOffset, sgeo, avFaceM, avFaceP);
+            div += br1DivFace(base + 5 * p_Nfp + i + j * p_Nq, b, faceOffset, sgeo, avFaceM, avFaceP);
           }
           if (j == 0) {
-            div += avDivFace(base + 1 * p_Nfp + i + k * p_Nq, b, faceOffset, sgeo, avFaceM, avFaceP);
+            div += br1DivFace(base + 1 * p_Nfp + i + k * p_Nq, b, faceOffset, sgeo, avFaceM, avFaceP);
           }
           if (j == p_Nq - 1) {
-            div += avDivFace(base + 3 * p_Nfp + i + k * p_Nq, b, faceOffset, sgeo, avFaceM, avFaceP);
+            div += br1DivFace(base + 3 * p_Nfp + i + k * p_Nq, b, faceOffset, sgeo, avFaceM, avFaceP);
           }
           if (i == 0) {
-            div += avDivFace(base + 4 * p_Nfp + j + k * p_Nq, b, faceOffset, sgeo, avFaceM, avFaceP);
+            div += br1DivFace(base + 4 * p_Nfp + j + k * p_Nq, b, faceOffset, sgeo, avFaceM, avFaceP);
           }
           if (i == p_Nq - 1) {
-            div += avDivFace(base + 2 * p_Nfp + j + k * p_Nq, b, faceOffset, sgeo, avFaceM, avFaceP);
+            div += br1DivFace(base + 2 * p_Nfp + j + k * p_Nq, b, faceOffset, sgeo, avFaceM, avFaceP);
           }
 
           rhs[id + b * offset] += div;

@@ -8,7 +8,10 @@ This is the nekRS port of the CompNek5000 case `dg_examples/dmr2d` (Woodward & C
 
 It is the first dgComp case with real (non-periodic) boundaries: inflow, outflow and a slip wall.
 
-**Status: with the positivity limiter, Mach 10 runs to t = 0.2 (2026-12-01, Polaris, N = 4). Without it, Mach 10 failed at step 5 (2026-11-30). The shock, Mach stem, triple point and wall jet are where the dmr2d run has them; with the limiter alone the field oscillates behind the shocks. Entropy viscosity (`artificialViscosity = yes`, as dmr2d) is ported but not yet compiled or run.**
+**Status: verified against dmr2d (2026-12-01, Polaris).**
+- With entropy viscosity and the positivity limiter, at Mach 10 with HLLC + KEP, on the dmr2d mesh (96 x 24, N = 3) and dt, the density matches the CompNek5000 dmr2d run at t = 0.04 and t = 0.2: the shocks, the triple point, the bubble and the wall jet roll-up.
+- With the limiter alone, Mach 10 runs to t = 0.2 but oscillates behind the shocks. With neither, it fails at step 5.
+- At N = 4 on the same mesh the bubble shows more streaks behind the reflected shock. The AV length scale is the element edge / (N - 1), so a higher N gets less viscosity. Compare with dmr2d at the same N.
 - Boundary conditions: inflow, symmetry (slip wall) and Neumann outflow, through `[DGCOMP] boundaryTypeMap` (see [Boundaries](#boundaries)).
 - The inflow data is the exact moving-shock state at each stage time. It is computed on the GPU by `dmrState` in `dgCompDMR3D.oudf`, which the udf includes inside `#ifdef __okl__`. The same kernel writes the initial condition.
 - **Positivity limiter and entropy viscosity on, as in dmr2d.** Without either, Mach 10 lost positivity near the shock within a few steps: the first run aborted at step 5 with `Unreasonable FLUID CFL (value: inf)`. `positivityLimiter = yes` (Zhang-Shu, after every SSPRK3 stage) keeps rho, rho e and rho (s - s0min) positive at every node, but it does not damp the oscillations at the shock. `artificialViscosity = yes` adds the entropy viscosity of `entrovisc.f` with the dmr2d constants (`avCstar = 1`, `avCmax = 0.3`, `avP = 0.7`, userparam02-04). Set `artificialViscosity = no` to see the limiter alone.

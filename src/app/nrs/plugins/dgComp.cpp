@@ -13,14 +13,16 @@
 
 #include "dgComp.hpp"
 
-// Status (M2): primitives (perfect gas, or NASA mixture with Newton for T),
+// Status: primitives (perfect gas, or NASA mixture with Newton for T),
 // trace gather and face exchange, KEP or EC flux-differencing volume term,
 // LLF / HLL / HLLC / blended interface flux, BR1 viscous terms with constant
 // or Cantera-fit (mixture-averaged) transport, SSPRK3 and the wave-speed
-// reduction, boundary conditions (compbc.f types, inviscid and BR1), and the
-// Zhang-Shu positivity limiter after each SSPRK3 stage (dgCompLimiter.okl),
-// and entropy-viscosity artificial viscosity (dgCompAV.okl).
-// Not yet: chemistry.
+// reduction, boundary conditions (compbc.f types, inviscid and BR1), the
+// Zhang-Shu positivity limiter after each SSPRK3 stage, and entropy-viscosity
+// artificial viscosity. The device code is in kernels/dgComp*.okl, one kernel
+// request per file (see buildKernel), with shared helpers in
+// kernels/dgCompCommon.okl.hpp.
+// Not yet: chemistry, restart, adaptive dt.
 // See doc/dg/ROADMAP.md.
 
 namespace
@@ -87,19 +89,19 @@ occa::memory o_primv; // primitives
 occa::memory o_faceM; // own trace, nTrace fields of faceOffset
 occa::memory o_faceP; // M + P after the face exchange
 occa::memory o_faceFlux; // lifted interface flux, nEq fields of faceOffset
-occa::memory o_lambda;
+occa::memory o_lambda;   // |u| + a at every node (maxWaveSpeed)
+oogs_t *gshFace = nullptr;
 
+// thermodynamic data, per species
 occa::memory o_bi; // internal-energy polynomial, nspec*(npa+1)
 occa::memory o_aa; // cp polynomial, nspec*npa
-occa::memory o_mw;
-occa::memory o_s0; // entropy at 298.15 K, 101325 Pa, nspec (positivity limiter)
+occa::memory o_mw; // molecular weight
+occa::memory o_s0; // entropy at 298.15 K, 101325 Pa (limiter and AV)
 
 // positivity limiter: global min of the entropy at the first setSolution
 // (compvar.f s0min)
 dfloat s0min = 0;
 bool s0minSet = false;
-
-oogs_t *gshFace = nullptr;
 
 // boundary conditions (compbc.f), per trace node
 dlong nTraceNodes = 0;   // Nelements*Nfaces*Nfp
@@ -135,24 +137,25 @@ oogs_t *gshAV = nullptr;
 int avStep = 0;   // steps taken (istep in eval_enmu)
 dfloat avDt = 0;  // dt of the current step
 
-occa::kernel primitivesKernel;
+// kernels, grouped by .okl file (see buildKernel)
+occa::kernel primitivesKernel; // dgComp
 occa::kernel conservedKernel;
 occa::kernel traceGatherKernel;
-occa::kernel volumeRhsKernel;
-occa::kernel surfaceFluxKernel;
-occa::kernel surfaceLiftKernel;
 occa::kernel ssprkStageKernel;
 occa::kernel waveSpeedKernel;
-occa::kernel transportKernel;
+occa::kernel volumeRhsKernel; // dgCompVolume
+occa::kernel surfaceFluxKernel; // dgCompSurface
+occa::kernel surfaceLiftKernel;
+occa::kernel boundaryStateKernel; // dgCompBoundary
+occa::kernel viscBoundaryKernel;
+occa::kernel transportKernel; // dgCompViscous
 occa::kernel viscGradKernel;
 occa::kernel viscFluxKernel;
 occa::kernel viscTraceGatherKernel;
 occa::kernel viscDivKernel;
-occa::kernel boundaryStateKernel;
-occa::kernel viscBoundaryKernel;
-occa::kernel entropyKernel;
+occa::kernel entropyKernel; // dgCompLimiter
 occa::kernel limiterKernel;
-occa::kernel avRhoSKernel;
+occa::kernel avRhoSKernel; // dgCompAV
 occa::kernel avDeviationKernel;
 occa::kernel avViscosityKernel;
 occa::kernel avGradKernel;
@@ -739,9 +742,21 @@ void dgComp::buildKernel(occa::properties kernelInfo)
   kernelInfo["defines/p_bcOutflow"] = bc::OUTFLOW;
   kernelInfo["defines/p_bcOutflowNeumann"] = bc::OUTFLOW_NEUMANN;
 
-  // one kernel request per .okl file: dgComp.okl, dgCompLimiter.okl, dgCompAV.okl
-  auto buildKernel = [&kernelInfo](const std::string &kernelName, const std::string &file = "dgComp") {
-    const auto path = getenv("NEKRS_KERNEL_DIR") + std::string("/app/nrs/plugins/");
+  const auto path = getenv("NEKRS_KERNEL_DIR") + std::string("/app/nrs/plugins/");
+
+  // device helpers shared by all dgComp*.okl files (included after the defines)
+  kernelInfo["includes"].asArray();
+  kernelInfo["includes"] += path + "dgCompCommon.okl.hpp";
+
+  // one kernel request per .okl file:
+  //   dgComp          EOS (primitives/conserved), trace gather, SSPRK stage, wave speed
+  //   dgCompVolume    volume term (KEP / EC flux differencing)
+  //   dgCompSurface   interface flux (LLF/HLL/HLLC) and surface lift
+  //   dgCompBoundary  inviscid ghost state and BR1 viscous boundary flux
+  //   dgCompViscous   transport properties and BR1 gradient, flux, divergence
+  //   dgCompLimiter   Zhang-Shu positivity limiter and entropy
+  //   dgCompAV        entropy viscosity
+  auto buildKernel = [&kernelInfo, &path](const std::string &kernelName, const std::string &file) {
     const auto fileName = path + file + ".okl";
     const auto reqName = file + "::";
     if (platform->options.compareArgs("REGISTER ONLY", "TRUE")) {
@@ -753,21 +768,21 @@ void dgComp::buildKernel(occa::properties kernelInfo)
     }
   };
 
-  primitivesKernel = buildKernel("dgPrimitives");
-  conservedKernel = buildKernel("dgConserved");
-  traceGatherKernel = buildKernel("dgTraceGather");
-  volumeRhsKernel = buildKernel("dgVolumeRhsHex3D");
-  surfaceFluxKernel = buildKernel("dgSurfaceFluxHex3D");
-  surfaceLiftKernel = buildKernel("dgSurfaceLiftHex3D");
-  ssprkStageKernel = buildKernel("dgSSPRKStage");
-  waveSpeedKernel = buildKernel("dgWaveSpeed");
-  transportKernel = buildKernel("dgTransport");
-  viscGradKernel = buildKernel("dgViscGradHex3D");
-  viscFluxKernel = buildKernel("dgViscFlux");
-  viscTraceGatherKernel = buildKernel("dgViscTraceGather");
-  viscDivKernel = buildKernel("dgViscDivHex3D");
-  boundaryStateKernel = buildKernel("dgBoundaryState");
-  viscBoundaryKernel = buildKernel("dgViscBoundary");
+  primitivesKernel = buildKernel("dgPrimitives", "dgComp");
+  conservedKernel = buildKernel("dgConserved", "dgComp");
+  traceGatherKernel = buildKernel("dgTraceGather", "dgComp");
+  ssprkStageKernel = buildKernel("dgSSPRKStage", "dgComp");
+  waveSpeedKernel = buildKernel("dgWaveSpeed", "dgComp");
+  volumeRhsKernel = buildKernel("dgVolumeRhsHex3D", "dgCompVolume");
+  surfaceFluxKernel = buildKernel("dgSurfaceFluxHex3D", "dgCompSurface");
+  surfaceLiftKernel = buildKernel("dgSurfaceLiftHex3D", "dgCompSurface");
+  boundaryStateKernel = buildKernel("dgBoundaryState", "dgCompBoundary");
+  viscBoundaryKernel = buildKernel("dgViscBoundary", "dgCompBoundary");
+  transportKernel = buildKernel("dgTransport", "dgCompViscous");
+  viscGradKernel = buildKernel("dgViscGradHex3D", "dgCompViscous");
+  viscFluxKernel = buildKernel("dgViscFlux", "dgCompViscous");
+  viscTraceGatherKernel = buildKernel("dgViscTraceGather", "dgCompViscous");
+  viscDivKernel = buildKernel("dgViscDivHex3D", "dgCompViscous");
   entropyKernel = buildKernel("dgEntropy", "dgCompLimiter");
   limiterKernel = buildKernel("dgPositivityLimiterHex3D", "dgCompLimiter");
   avRhoSKernel = buildKernel("dgAVRhoS", "dgCompAV");
