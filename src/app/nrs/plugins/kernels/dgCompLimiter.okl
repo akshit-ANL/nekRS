@@ -1,0 +1,470 @@
+// dgComp positivity limiter (port of CompNek5000 rungeKutta.f::pp_limiter,
+// eval_rU_shift, eval_rS_shift) and the entropy used for s0min
+// (compvar.f::eval_dependent_vars, lines 169-181 and 229-233).
+//
+// Built from the same kernelInfo as dgComp.okl (request "dgCompLimiter::"),
+// so the same defines are available: p_Nspec, p_Npa, p_Neq, p_Ru,
+// p_perfectGas, p_cv, p_P*. The small thermo helpers are repeated here rather
+// than shared with dgComp.okl through an #include.
+//
+// Conserved fields (stride offset): 0..2 rho*u, 3 rho*E, 4.. rho*Y_k.
+
+#define p_limEps 1e-10    // pp_limiter eps2
+#define p_limTiny 1e-20   // |rho Y| below this is set to 0
+#define p_limTref 298.15
+#define p_limPref 101325.0
+#define p_limYmin 1e-16   // partial-pressure floor in the entropy
+#define p_limNewtonTol 1e-8
+#define p_limNewtonMaxIt 1000
+#define p_limNewtonT0 500.0
+
+// reduction rows: p_Neq JW-weighted sums, the element volume, min(rho)
+#define p_limNred (p_Neq + 2)
+
+// shared scalars
+#define LIM_RHOMIN 0
+#define LIM_RUAVG 1
+#define LIM_RSAVG 2
+#define LIM_THETA_U 3
+#define LIM_THETA_S 4
+#define LIM_NSCAL 5
+
+// T from the mass-specific internal energy: Newton on
+// sum_k Y_k u_k(T) = e with u_k(T) = sum_c bi[k*(npa+1)+c] T^c,
+// same start, tolerance and cap as eval_rS_shift (no clipping there).
+// The species sum is folded into one polynomial first, as in dgPrimitives.
+// Perfect gas: e = cv T.
+dfloat limTemperature(const dfloat *Y, const dfloat intE, const dfloat *bi)
+{
+#if p_perfectGas
+  return intE / p_cv;
+#else
+  dfloat b[p_Npa + 1];
+  for (int c = 0; c <= p_Npa; c++) {
+    b[c] = 0;
+  }
+  for (int k = 0; k < p_Nspec; k++) {
+    for (int c = 0; c <= p_Npa; c++) {
+      b[c] += Y[k] * bi[k * (p_Npa + 1) + c];
+    }
+  }
+
+  dfloat T = p_limNewtonT0;
+  dfloat dT = 1;
+  int it = 0;
+  while (fabs(dT) > p_limNewtonTol && it <= p_limNewtonMaxIt) {
+    it++;
+    dfloat u0 = b[p_Npa];
+    dfloat dudT = p_Npa * b[p_Npa];
+    for (int c = p_Npa - 1; c >= 1; c--) {
+      u0 = u0 * T + b[c];
+      dudT = dudT * T + c * b[c];
+    }
+    u0 = u0 * T + b[0] - intE;
+    dT = -u0 / dudT;
+    T += dT;
+  }
+  return T;
+#endif
+}
+
+// Mixture entropy per unit mass (compvar.f lines 169-181):
+//   s = sum_k Y_k s_k,
+//   s_k = s0_k + aa_k0 ln(T/298.15) - (Ru/W_k) ln(p_k/101325)
+//         + sum_{c=1}^{npa-1} aa_kc (T^c - 298.15^c)/c,
+//   p_k = rho max(1e-16, Y_k) Ru T / W_k.
+// Perfect gas (aa = {cp}, s0 = {0}, W = Ru/R): s = cv ln(p/rho^gamma) + const.
+dfloat limEntropy(const dfloat rho,
+                  const dfloat *Y,
+                  const dfloat T,
+                  const dfloat *mw,
+                  const dfloat *aa,
+                  const dfloat *s0)
+{
+  const dfloat lnT = log(T / p_limTref);
+  dfloat s = 0;
+  for (int k = 0; k < p_Nspec; k++) {
+    const dfloat Rk = p_Ru / mw[k];
+    const dfloat pk = rho * fmax(p_limYmin, Y[k]) * Rk * T;
+    dfloat sk = s0[k] + aa[k * p_Npa] * lnT - Rk * log(pk / p_limPref);
+    dfloat Tc = 1;
+    dfloat Trc = 1;
+    for (int c = 1; c < p_Npa; c++) {
+      Tc *= T;
+      Trc *= p_limTref;
+      sk += aa[k * p_Npa + c] * (Tc - Trc) / c;
+    }
+    s += Y[k] * sk;
+  }
+  return s;
+}
+
+// rho, Y and e from a conserved state q[p_Neq]
+dfloat limDecode(const dfloat *q, dfloat *Y, dfloat *intE)
+{
+  dfloat rho = 0;
+  for (int k = 0; k < p_Nspec; k++) {
+    rho += q[4 + k];
+  }
+  for (int k = 0; k < p_Nspec; k++) {
+    Y[k] = q[4 + k] / rho;
+  }
+  const dfloat m2 = q[0] * q[0] + q[1] * q[1] + q[2] * q[2];
+  *intE = q[3] / rho - 0.5 * m2 / (rho * rho);
+  return rho;
+}
+
+// eval_rU_shift: rho (e - sum_k Y_k u_k(0)), i.e. rho times the internal
+// energy above its T = 0 value (rho e for a perfect gas)
+dfloat limRU(const dfloat *q, const dfloat *bi)
+{
+  dfloat Y[p_Nspec];
+  dfloat intE;
+  const dfloat rho = limDecode(q, Y, &intE);
+  dfloat ush = intE;
+  for (int k = 0; k < p_Nspec; k++) {
+    ush -= Y[k] * bi[k * (p_Npa + 1)];
+  }
+  return rho * ush;
+}
+
+// eval_rS_shift: rho (s - s0min)
+dfloat limRS(const dfloat *q,
+             const dfloat s0min,
+             const dfloat *mw,
+             const dfloat *bi,
+             const dfloat *aa,
+             const dfloat *s0)
+{
+  dfloat Y[p_Nspec];
+  dfloat intE;
+  const dfloat rho = limDecode(q, Y, &intE);
+  const dfloat T = limTemperature(Y, intE, bi);
+  return rho * (limEntropy(rho, Y, T, mw, aa, s0) - s0min);
+}
+
+// Entropy per unit mass at every node, from the primitives (T after the
+// optional clip, as compvar.f uses it). The host takes the global minimum
+// at the first setSolution: s0min (compvar.f lines 229-233).
+@kernel void dgEntropy(const dlong N,
+                       const dlong offset,
+                       @ restrict const dfloat *mw,
+                       @ restrict const dfloat *aa,
+                       @ restrict const dfloat *s0,
+                       @ restrict const dfloat *P,
+                       @ restrict dfloat *s)
+{
+  for (dlong n = 0; n < N; ++n; @tile(p_blockSize, @outer, @inner)) {
+    if (n < N) {
+      dfloat Y[p_Nspec];
+      for (int k = 0; k < p_Nspec; k++) {
+        Y[k] = P[n + (p_PY0 + k) * offset];
+      }
+      s[n] = limEntropy(P[n + p_PRHO * offset], Y, P[n + p_PT * offset], mw, aa, s0);
+    }
+  }
+}
+
+// Zhang-Shu positivity limiter, rungeKutta.f::pp_limiter. Per element, in
+// this order, each step scaling the element towards its JW-weighted average
+// q_avg (q <- q_avg + theta (q - q_avg)):
+//   0. |rho Y_k| < 1e-20 -> 0
+//   1. min rho < eps:       rho Y_k only, theta = (rho_avg - eps)/(rho_avg - min)
+//   2. min rho Y_k < 0:     that species, theta = avg/(avg - min)
+//   3. min rU < eps:        all fields, theta = (rU(q_avg) - eps)/(rU(q_avg) - min)
+//   4. min rS < 0:          all fields, theta = rS(q_avg)/(rS(q_avg) - min),
+//                           clamped to [0, 1]
+// with eps = 1e-10, rU = eval_rU_shift, rS = rho (s - s0min), and every
+// minimum started at 1 as in the Fortran.
+// These scalings leave the element averages unchanged (up to round-off), so
+// the averages, rU(q_avg) and rS(q_avg) are computed once after step 0; the
+// Fortran recomputes them in each step.
+// One element per work-group, threads (j, i), each owning the column k.
+@kernel void dgPositivityLimiterHex3D(const dlong Nelements,
+                                      const dlong offset,
+                                      const dfloat s0min,
+                                      @ restrict const dfloat *vgeo,
+                                      @ restrict const dfloat *mw,
+                                      @ restrict const dfloat *bi,
+                                      @ restrict const dfloat *aa,
+                                      @ restrict const dfloat *s0,
+                                      @ restrict dfloat *U)
+{
+  for (dlong e = 0; e < Nelements; ++e; @outer(0)) {
+    @shared dfloat s_col[p_limNred][p_Nq][p_Nq]; // per-column partials
+    @shared dfloat s_row[p_limNred][p_Nq];       // reduced over j
+    @shared dfloat s_avg[p_Neq];                 // element averages
+    @shared dfloat s_scal[LIM_NSCAL];
+    @shared dfloat s_thetaY[p_Nspec];
+    @shared int s_limY[p_Nspec];
+    @shared int s_lim[2]; // 0: rU step, 1: rS step
+
+    // step 0 and the reductions for the averages and min rho
+    for (int j = 0; j < p_Nq; ++j; @inner(1)) {
+      for (int i = 0; i < p_Nq; ++i; @inner(0)) {
+        dfloat sum[p_Neq];
+        for (int f = 0; f < p_Neq; f++) {
+          sum[f] = 0;
+        }
+        dfloat vol = 0;
+        dfloat rhoMin = 1;
+        for (int k = 0; k < p_Nq; ++k) {
+          const dlong id = e * p_Np + k * p_Nfp + j * p_Nq + i;
+          const dlong gid = e * p_Np * p_Nvgeo + k * p_Nfp + j * p_Nq + i;
+          const dfloat JW = vgeo[gid + p_JWID * p_Np];
+          dfloat rho = 0;
+          for (int kk = 0; kk < p_Nspec; kk++) {
+            const dlong idk = id + (4 + kk) * offset;
+            if (fabs(U[idk]) < p_limTiny) {
+              U[idk] = 0;
+            }
+            rho += U[idk];
+          }
+          rhoMin = fmin(rhoMin, rho);
+          for (int f = 0; f < p_Neq; f++) {
+            sum[f] += JW * U[id + f * offset];
+          }
+          vol += JW;
+        }
+        for (int f = 0; f < p_Neq; f++) {
+          s_col[f][j][i] = sum[f];
+        }
+        s_col[p_Neq][j][i] = vol;
+        s_col[p_Neq + 1][j][i] = rhoMin;
+      }
+    }
+
+    @barrier();
+
+    for (int j = 0; j < p_Nq; ++j; @inner(1)) {
+      for (int i = 0; i < p_Nq; ++i; @inner(0)) {
+        for (int r = j; r < p_limNred; r += p_Nq) {
+          dfloat v = s_col[r][0][i];
+          for (int jj = 1; jj < p_Nq; jj++) {
+            v = (r == p_Neq + 1) ? fmin(v, s_col[r][jj][i]) : v + s_col[r][jj][i];
+          }
+          s_row[r][i] = v;
+        }
+      }
+    }
+
+    @barrier();
+
+    for (int j = 0; j < p_Nq; ++j; @inner(1)) {
+      for (int i = 0; i < p_Nq; ++i; @inner(0)) {
+        if (j == 0 && i == 0) {
+          dfloat tot[p_limNred];
+          for (int r = 0; r < p_limNred; r++) {
+            dfloat v = s_row[r][0];
+            for (int ii = 1; ii < p_Nq; ii++) {
+              v = (r == p_Neq + 1) ? fmin(v, s_row[r][ii]) : v + s_row[r][ii];
+            }
+            tot[r] = v;
+          }
+          dfloat q[p_Neq];
+          for (int f = 0; f < p_Neq; f++) {
+            q[f] = tot[f] / tot[p_Neq];
+            s_avg[f] = q[f];
+          }
+          s_scal[LIM_RHOMIN] = tot[p_Neq + 1];
+          s_scal[LIM_RUAVG] = limRU(q, bi);
+          s_scal[LIM_RSAVG] = limRS(q, s0min, mw, bi, aa, s0);
+        }
+      }
+    }
+
+    @barrier();
+
+    // step 1 (density, species only), then min rho Y_k
+    for (int j = 0; j < p_Nq; ++j; @inner(1)) {
+      for (int i = 0; i < p_Nq; ++i; @inner(0)) {
+        const dfloat rhoMin = s_scal[LIM_RHOMIN];
+        dfloat rhoAvg = 0;
+        for (int kk = 0; kk < p_Nspec; kk++) {
+          rhoAvg += s_avg[4 + kk];
+        }
+        const int lim = rhoMin < p_limEps;
+        const dfloat theta = lim ? (rhoAvg - p_limEps) / (rhoAvg - rhoMin) : 1;
+
+        dfloat ymin[p_Nspec];
+        for (int kk = 0; kk < p_Nspec; kk++) {
+          ymin[kk] = 1;
+        }
+        for (int k = 0; k < p_Nq; ++k) {
+          const dlong id = e * p_Np + k * p_Nfp + j * p_Nq + i;
+          for (int kk = 0; kk < p_Nspec; kk++) {
+            const dlong idk = id + (4 + kk) * offset;
+            dfloat q = U[idk];
+            if (lim) {
+              const dfloat avg = s_avg[4 + kk];
+              q = avg + theta * (q - avg);
+              U[idk] = q;
+            }
+            ymin[kk] = fmin(ymin[kk], q);
+          }
+        }
+        for (int kk = 0; kk < p_Nspec; kk++) {
+          s_col[kk][j][i] = ymin[kk];
+        }
+      }
+    }
+
+    @barrier();
+
+    for (int j = 0; j < p_Nq; ++j; @inner(1)) {
+      for (int i = 0; i < p_Nq; ++i; @inner(0)) {
+        for (int r = j; r < p_Nspec; r += p_Nq) {
+          dfloat v = s_col[r][0][i];
+          for (int jj = 1; jj < p_Nq; jj++) {
+            v = fmin(v, s_col[r][jj][i]);
+          }
+          s_row[r][i] = v;
+        }
+      }
+    }
+
+    @barrier();
+
+    for (int j = 0; j < p_Nq; ++j; @inner(1)) {
+      for (int i = 0; i < p_Nq; ++i; @inner(0)) {
+        const int t = j * p_Nq + i;
+        for (int r = t; r < p_Nspec; r += p_Nq * p_Nq) {
+          dfloat v = s_row[r][0];
+          for (int ii = 1; ii < p_Nq; ii++) {
+            v = fmin(v, s_row[r][ii]);
+          }
+          const dfloat avg = s_avg[4 + r];
+          s_limY[r] = v < 0;
+          s_thetaY[r] = (v < 0) ? avg / (avg - v) : 1;
+        }
+      }
+    }
+
+    @barrier();
+
+    // step 2 (each species), then min rU
+    for (int j = 0; j < p_Nq; ++j; @inner(1)) {
+      for (int i = 0; i < p_Nq; ++i; @inner(0)) {
+        dfloat rUmin = 1;
+        for (int k = 0; k < p_Nq; ++k) {
+          const dlong id = e * p_Np + k * p_Nfp + j * p_Nq + i;
+          dfloat q[p_Neq];
+          for (int f = 0; f < p_Neq; f++) {
+            q[f] = U[id + f * offset];
+          }
+          for (int kk = 0; kk < p_Nspec; kk++) {
+            if (s_limY[kk]) {
+              const dfloat avg = s_avg[4 + kk];
+              q[4 + kk] = avg + s_thetaY[kk] * (q[4 + kk] - avg);
+              U[id + (4 + kk) * offset] = q[4 + kk];
+            }
+          }
+          rUmin = fmin(rUmin, limRU(q, bi));
+        }
+        s_col[0][j][i] = rUmin;
+      }
+    }
+
+    @barrier();
+
+    for (int j = 0; j < p_Nq; ++j; @inner(1)) {
+      for (int i = 0; i < p_Nq; ++i; @inner(0)) {
+        if (j == 0) {
+          dfloat v = s_col[0][0][i];
+          for (int jj = 1; jj < p_Nq; jj++) {
+            v = fmin(v, s_col[0][jj][i]);
+          }
+          s_row[0][i] = v;
+        }
+      }
+    }
+
+    @barrier();
+
+    for (int j = 0; j < p_Nq; ++j; @inner(1)) {
+      for (int i = 0; i < p_Nq; ++i; @inner(0)) {
+        if (j == 0 && i == 0) {
+          dfloat v = s_row[0][0];
+          for (int ii = 1; ii < p_Nq; ii++) {
+            v = fmin(v, s_row[0][ii]);
+          }
+          const dfloat rUavg = s_scal[LIM_RUAVG];
+          s_lim[0] = v < p_limEps;
+          s_scal[LIM_THETA_U] = (rUavg - p_limEps) / (rUavg - v);
+        }
+      }
+    }
+
+    @barrier();
+
+    // step 3 (internal energy, all fields), then min rS
+    for (int j = 0; j < p_Nq; ++j; @inner(1)) {
+      for (int i = 0; i < p_Nq; ++i; @inner(0)) {
+        const int lim = s_lim[0];
+        const dfloat theta = s_scal[LIM_THETA_U];
+        dfloat rSmin = 1;
+        for (int k = 0; k < p_Nq; ++k) {
+          const dlong id = e * p_Np + k * p_Nfp + j * p_Nq + i;
+          dfloat q[p_Neq];
+          for (int f = 0; f < p_Neq; f++) {
+            q[f] = U[id + f * offset];
+            if (lim) {
+              q[f] = s_avg[f] + theta * (q[f] - s_avg[f]);
+              U[id + f * offset] = q[f];
+            }
+          }
+          rSmin = fmin(rSmin, limRS(q, s0min, mw, bi, aa, s0));
+        }
+        s_col[0][j][i] = rSmin;
+      }
+    }
+
+    @barrier();
+
+    for (int j = 0; j < p_Nq; ++j; @inner(1)) {
+      for (int i = 0; i < p_Nq; ++i; @inner(0)) {
+        if (j == 0) {
+          dfloat v = s_col[0][0][i];
+          for (int jj = 1; jj < p_Nq; jj++) {
+            v = fmin(v, s_col[0][jj][i]);
+          }
+          s_row[0][i] = v;
+        }
+      }
+    }
+
+    @barrier();
+
+    for (int j = 0; j < p_Nq; ++j; @inner(1)) {
+      for (int i = 0; i < p_Nq; ++i; @inner(0)) {
+        if (j == 0 && i == 0) {
+          dfloat v = s_row[0][0];
+          for (int ii = 1; ii < p_Nq; ii++) {
+            v = fmin(v, s_row[0][ii]);
+          }
+          const dfloat rSavg = s_scal[LIM_RSAVG];
+          s_lim[1] = v < 0;
+          s_scal[LIM_THETA_S] = fmin(fmax(rSavg / (rSavg - v), 0.0), 1.0);
+        }
+      }
+    }
+
+    @barrier();
+
+    // step 4 (entropy, all fields)
+    for (int j = 0; j < p_Nq; ++j; @inner(1)) {
+      for (int i = 0; i < p_Nq; ++i; @inner(0)) {
+        if (s_lim[1]) {
+          const dfloat theta = s_scal[LIM_THETA_S];
+          for (int k = 0; k < p_Nq; ++k) {
+            const dlong id = e * p_Np + k * p_Nfp + j * p_Nq + i;
+            for (int f = 0; f < p_Neq; f++) {
+              const dlong idf = id + f * offset;
+              U[idf] = s_avg[f] + theta * (U[idf] - s_avg[f]);
+            }
+          }
+        }
+      }
+    }
+  }
+}

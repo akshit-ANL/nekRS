@@ -42,7 +42,9 @@
 //   reacting = no             # ifforces
 //   splitChemistry = no       # ifsplitchem
 //   clip = no                 # ifclip
-//   positivityLimiter = no    # ifpplim
+//   positivityLimiter = no    # ifpplim: Zhang-Shu limiter after each SSPRK3 stage
+//                             # (rho, rho Y_k, internal energy, entropy >= s0min);
+//                             # nasa needs s0.dat
 //   artificialViscosity = no  # ifavisc
 //   fullInterfaceLLF = no     # ifIntLLFfull
 //   species = O2, N2          # nasa only, optional, names the Y_k output fields

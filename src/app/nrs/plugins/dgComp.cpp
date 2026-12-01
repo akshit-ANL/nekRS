@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <cctype>
+#include <cmath>
 #include <fstream>
 #include <iterator>
 #include <sstream>
@@ -15,8 +16,9 @@
 // trace gather and face exchange, KEP or EC flux-differencing volume term,
 // LLF / HLL / HLLC / blended interface flux, BR1 viscous terms with constant
 // or Cantera-fit (mixture-averaged) transport, SSPRK3 and the wave-speed
-// reduction, boundary conditions (compbc.f types, inviscid and BR1).
-// Not yet: chemistry, positivity limiter, artificial viscosity.
+// reduction, boundary conditions (compbc.f types, inviscid and BR1), and the
+// Zhang-Shu positivity limiter after each SSPRK3 stage (dgCompLimiter.okl).
+// Not yet: chemistry, artificial viscosity.
 // See doc/dg/ROADMAP.md.
 
 namespace
@@ -88,6 +90,12 @@ occa::memory o_lambda;
 occa::memory o_bi; // internal-energy polynomial, nspec*(npa+1)
 occa::memory o_aa; // cp polynomial, nspec*npa
 occa::memory o_mw;
+occa::memory o_s0; // entropy at 298.15 K, 101325 Pa, nspec (positivity limiter)
+
+// positivity limiter: global min of the entropy at the first setSolution
+// (compvar.f s0min)
+dfloat s0min = 0;
+bool s0minSet = false;
 
 oogs_t *gshFace = nullptr;
 
@@ -126,6 +134,8 @@ occa::kernel viscTraceGatherKernel;
 occa::kernel viscDivKernel;
 occa::kernel boundaryStateKernel;
 occa::kernel viscBoundaryKernel;
+occa::kernel entropyKernel;
+occa::kernel limiterKernel;
 
 bool buildKernelCalled = false;
 bool setupCalled = false;
@@ -641,10 +651,11 @@ void dgComp::buildKernel(occa::properties kernelInfo)
   kernelInfo["defines/p_bcOutflow"] = bc::OUTFLOW;
   kernelInfo["defines/p_bcOutflowNeumann"] = bc::OUTFLOW_NEUMANN;
 
-  auto buildKernel = [&kernelInfo](const std::string &kernelName) {
+  // one kernel request per .okl file: dgComp.okl, dgCompLimiter.okl
+  auto buildKernel = [&kernelInfo](const std::string &kernelName, const std::string &file = "dgComp") {
     const auto path = getenv("NEKRS_KERNEL_DIR") + std::string("/app/nrs/plugins/");
-    const auto fileName = path + "dgComp.okl";
-    const auto reqName = "dgComp::";
+    const auto fileName = path + file + ".okl";
+    const auto reqName = file + "::";
     if (platform->options.compareArgs("REGISTER ONLY", "TRUE")) {
       platform->kernelRequests.add(reqName, fileName, kernelInfo);
       return occa::kernel();
@@ -669,6 +680,8 @@ void dgComp::buildKernel(occa::properties kernelInfo)
   viscDivKernel = buildKernel("dgViscDivHex3D");
   boundaryStateKernel = buildKernel("dgBoundaryState");
   viscBoundaryKernel = buildKernel("dgViscBoundary");
+  entropyKernel = buildKernel("dgEntropy", "dgCompLimiter");
+  limiterKernel = buildKernel("dgPositivityLimiterHex3D", "dgCompLimiter");
 }
 
 void dgComp::setup()
@@ -716,11 +729,18 @@ void setupImpl(const dgComp::thermo_t &th)
 
   readOptions();
 
-  nekrsCheck(opt.reacting || opt.positivityLimiter || opt.artificialViscosity,
+  nekrsCheck(opt.reacting || opt.artificialViscosity,
              platform->comm.mpiComm(),
              EXIT_FAILURE,
              "%s\n",
-             "dgComp: chemistry, positivity limiter and AV are not implemented yet; see doc/dg/ROADMAP.md");
+             "dgComp: chemistry and AV are not implemented yet; see doc/dg/ROADMAP.md");
+  // the limiter's entropy step needs s0 (s0.dat for thermo = nasa)
+  nekrsCheck(opt.positivityLimiter && th.s0.size() != static_cast<size_t>(nspec),
+             platform->comm.mpiComm(),
+             EXIT_FAILURE,
+             "dgComp: positivityLimiter needs s0 for every species (%zu values, nspec = %d)\n",
+             th.s0.size(),
+             nspec);
   // EC energy flux has T terms up to fjT(4) (runcomp.f: npa <= 5 with ifVolEC)
   nekrsCheck(opt.volumeFlux == 1 && npa > 5,
              platform->comm.mpiComm(),
@@ -807,6 +827,13 @@ void setupImpl(const dgComp::thermo_t &th)
   o_aa.copyFrom(th.aa.data());
   o_mw = platform->device.malloc<dfloat>(th.mw.size());
   o_mw.copyFrom(th.mw.data());
+  {
+    // kernel argument even with the limiter off
+    std::vector<dfloat> s0(nspec, 0.0);
+    std::copy_n(th.s0.begin(), std::min(th.s0.size(), s0.size()), s0.begin());
+    o_s0 = platform->device.malloc<dfloat>(nspec);
+    o_s0.copyFrom(s0.data());
+  }
 
   // Face exchange: globalFaceIds pairs each face node with its neighbour's
   // (periodicity included), so a gs-add gives M + P.
@@ -944,6 +971,24 @@ void dgComp::setSolution(const std::vector<dfloat> &U)
              "dgComp::setSolution: size must be nEq*fieldOffset");
   o_Ucons.copyFrom(U.data(), U.size());
   computePrimitives();
+
+  // s0min for the limiter's entropy step: global min of s over the first
+  // state set, as compvar.f does on its first call (icalld = 0)
+  if (opt.positivityLimiter && !s0minSet) {
+    auto o_s = platform->deviceMemoryPool.reserve<dfloat>(fieldOffset);
+    entropyKernel(mesh->Nlocal, fieldOffset, o_mw, o_aa, o_s0, o_primv, o_s);
+    s0min = platform->linAlg->min(mesh->Nlocal, o_s, platform->comm.mpiComm());
+    s0minSet = true;
+    nekrsCheck(!std::isfinite(s0min),
+               platform->comm.mpiComm(),
+               EXIT_FAILURE,
+               "dgComp: s0min = %g is not finite (rho, T or Y not positive in the initial state?)\n",
+               s0min);
+    if (platform->comm.mpiRank() == 0) {
+      printf("dgComp: positivity limiter s0min=%.10g J/(kg K)\n", s0min);
+    }
+  }
+
   copyToFluid();
 }
 
@@ -996,6 +1041,11 @@ void dgComp::computePrimitives()
 void dgComp::step(double time, dfloat dt)
 {
   checkReady("step");
+  nekrsCheck(opt.positivityLimiter && !s0minSet,
+             platform->comm.mpiComm(),
+             EXIT_FAILURE,
+             "%s\n",
+             "dgComp::step: positivityLimiter needs dgComp::setSolution first (it sets s0min)");
 
   // SSPRK3 in Shu-Osher form, U <- alpha*U0 + beta*(U + dt*rhs).
   // Same coefficients as CompNek5000 rungeKutta.f; note the Fortran rkRHS is
@@ -1009,7 +1059,10 @@ void dgComp::step(double time, dfloat dt)
   for (int s = 0; s < 3; s++) {
     computeRhs(time + cstage[s] * dt);
     ssprkStageKernel(mesh->Nlocal, fieldOffset, alpha[s], beta[s], dt, o_U0, o_rhs, o_Ucons);
-    // TODO(M3): Zhang-Shu positivity limiter when opt.positivityLimiter
+    if (opt.positivityLimiter) {
+      // rungeKutta.f: pp_limiter after every stage
+      limiterKernel(mesh->Nelements, fieldOffset, s0min, mesh->o_vgeo, o_mw, o_bi, o_aa, o_s0, o_Ucons);
+    }
     computePrimitives();
   }
 

@@ -19,7 +19,7 @@ The plan and design live in [ROADMAP.md](ROADMAP.md). The Fortran-routine-to-nek
 - **Machines:** `polaris` (CUDA), `aurora` (DPCPP), `local`.
 - **Bug reports:** use the template at the end of this file.
 
-Last updated: 2026-11-25
+Last updated: 2026-12-01
 
 ---
 
@@ -51,9 +51,10 @@ The inviscid solver (T-01 to T-19) builds and runs: the inviscid HLLC compHIT ru
 | T-31 | BR1 viscous terms (`liftGrad`, `divQ_weak`, `viscous.f` `eval_visc_U/EY`): `dgViscGradHex3D` (strong derivative plus central lift), `dgViscFlux` (tau, Fick + correction, u.tau + lambda grad T + sum h_k J_k), `dgViscTraceGather`, normal-flux oogs exchange, `dgViscDivHex3D` (weak divergence, central flux) | M2 | verified | - | fec26b12 | `[DGCOMP] viscous = yes`. Gradients of u, v, w, T and, for nspec > 1, X_k. Uses full metrics, unlike the Fortran `dgGrad_weak` (B-04). Viscous HLLC compHIT, dt = 1e-10, matches CompNek5000 `stat_ref.dat` to about 1e-7 relative (K/K0 3.5e-8, omega2 1.5e-7) over 4.5 tau0; urms ends at 58.74 m/s in both |
 | T-50 | Fit-based transport on the GPU: `dgTransport` kernel, Cantera `MixTransport` formulas (Wilke mu, averaged lambda, mixture-averaged D_k) from Cantera's own polynomial fits; `transport = constant` (mu, prandtl, lewis) alternative; `examples/dgCompHIT/exportTransport.py` writes `visc/cond/diff/mw.dat` and checks the formulas against Cantera | M2 | verified | - | fec26b12 | No Cantera at run time. Replaces T-32 and T-41 for transport. Verified through the T-31 compHIT comparison (single-species-pair air only; multi-species D_k not exercised yet) |
 | T-51 | `dgComp::computeTransport()` / `dgComp::viscous()`: transport at the end-of-step state (Fortran `eval_dependent_vars` after each step); `dgCompHIT.udf` Re_lambda from <mu>, as `base.usr` (`glsc2(bm1,vis1,n)/volvm1`) | M2 | done | - | 30eacdaa | Fixes the Re_lambda difference in the T-31 comparison (25.13 Fortran vs 26.54 nekRS with constant `mu0`). Not compiled yet |
-| T-49 | EC volume flux (`getFlux_EC`, `ifVolEC`): `ecFluxAdd` in `dgVolumeRhsHex3D`, Gouasmi et al. (2020) multicomponent flux with the `logMean` series | M1 | done | - | - | `[DGCOMP] volumeFlux = ec`. Needs npa <= 5 (host check, as `runcomp.f`). Perfect gas uses bi = {0, cv}. Not compiled yet; T-23 tests it |
-| T-36 | Boundary conditions (`compbc.f`, keyed on EToB): `dgBoundaryState` (ghost state into faceP = faceM + ghost: wall, symmetry, inflow, inflowPInt, outflow, outflowNeumann) and `dgViscBoundary` (BR1 boundary flux: adiabatic, impermeable wall/symmetry); `[DGCOMP] boundaryTypeMap` per boundary id; `dgComp::setBoundaryData(fn(time, o_bcData))` called at every stage time, with `o_faceCoords()`, `faceStride()`, `Ntrace()`, `o_boundaryType()` | M3 | done | - | - | Removes the periodic-only abort of T-19. bcData: u, v, w, p, T, Y_k (stride `faceStride()`). Not compiled yet; first test is C-04 |
-| T-52 | `dgCompDMR3D` case (C-04): par, udf, `dgCompDMR3D.oudf` (`dmrState`: exact moving-shock IC and inflow data), `.usr` boundary ids, `input.box`, README | M3 | done | - | - | Case kernels go in a `.oudf` included under `#ifdef __okl__`. No AV or limiter yet, so start at `[CASEDATA] mach = 2`. Not built or run |
+| T-49 | EC volume flux (`getFlux_EC`, `ifVolEC`): `ecFluxAdd` in `dgVolumeRhsHex3D`, Gouasmi et al. (2020) multicomponent flux with the `logMean` series | M1 | done | - | 3ce946f0 | `[DGCOMP] volumeFlux = ec`. Needs npa <= 5 (host check, as `runcomp.f`). Perfect gas uses bi = {0, cv}. Builds and runs in C-04; T-23 tests entropy conservation |
+| T-36 | Boundary conditions (`compbc.f`, keyed on EToB): `dgBoundaryState` (ghost state into faceP = faceM + ghost: wall, symmetry, inflow, inflowPInt, outflow, outflowNeumann) and `dgViscBoundary` (BR1 boundary flux: adiabatic, impermeable wall/symmetry); `[DGCOMP] boundaryTypeMap` per boundary id; `dgComp::setBoundaryData(fn(time, o_bcData))` called at every stage time, with `o_faceCoords()`, `faceStride()`, `Ntrace()`, `o_boundaryType()` | M3 | done | - | 3ce946f0 | Removes the periodic-only abort of T-19. bcData: u, v, w, p, T, Y_k (stride `faceStride()`). Builds and runs in C-04 (Mach 2) |
+| T-52 | `dgCompDMR3D` case (C-04): par, udf, `dgCompDMR3D.oudf` (`dmrState`: exact moving-shock IC and inflow data), `.usr` boundary ids, `input.box`, README | M3 | done | polaris | 3ce946f0 | Case kernels go in a `.oudf` included under `#ifdef __okl__`. Builds and runs; Mach 10 needs shock capturing (B-09) |
+| T-37 | Zhang-Shu positivity limiter (`pp_limiter`, `eval_rU_shift`, `eval_rS_shift`; s0min from `compvar`): `dgPositivityLimiterHex3D` in the new `kernels/dgCompLimiter.okl`, after every SSPRK3 stage; `dgEntropy` gives s0min (global min of s) at the first `setSolution` | M3 | done | - | - | `[DGCOMP] positivityLimiter = yes`; nasa needs `s0.dat`. One element per work-group, shared-memory reductions. Element averages, rU and rS of the average are computed once (the rescalings keep them), so it differs from the Fortran only by round-off. Not compiled yet; first test is C-04 |
 
 ## 2. Pending (current: M0 and M1)
 
@@ -80,8 +81,7 @@ The inviscid solver (T-01 to T-19) builds and runs: the inviscid HLLC compHIT ru
 | T-33 | `ENABLE_CANTERA` / `CANTERA_DIR` in CMake, with stubs when Cantera is absent | M2 | todo | |
 | T-34 | Molar masses and thermo fits from Cantera instead of the `.dat` files | M2 | todo | |
 | T-35 | Validate compHIT, LLF and HLLC, against `stat_ref.dat` and Bielawski Fig. A.15 | M2 | wip | Viscous HLLC vs CompNek5000 done (T-31). Left: viscous LLF, a run at the production dt = 1.5e-10 to endTime 5e-7, and the Johnson/Bielawski overlay (`plot_hit_comparison.py --case`) |
-| T-37 | Zhang-Shu positivity limiter | M3 | todo | |
-| T-38 | Entropy viscosity (`eval_enmu`, `eval_enhe`) | M3 | todo | Uses avCstar, avCmax, avP |
+| T-38 | Entropy viscosity (`eval_enmu`, `eval_enhe`) | M3 | todo | Uses avCstar, avCmax, avP. Fix B-08 (`entrovisc.f:319`, `tpz1` should be `tpz2`) in the port |
 | T-39 | Strang-split chemistry (`integrate_chem`), host Cantera | M4 | todo | Uses dtChem |
 | T-40 | Unsplit chemistry source (`compf.f`) | M4 | todo | |
 | T-41 | GPU transport (Phase B) | M5 | done | Done early as T-50 |
@@ -96,7 +96,7 @@ The inviscid solver (T-01 to T-19) builds and runs: the inviscid HLLC compHIT ru
 | C-01 | `dgCompHIT` (Re_lambda=100, Mt=0.6) | Main 3D validation | `compHIT_direct_Re_lamda_100/LLF` | M1 (inviscid), M2 (full) | wip |
 | C-02 | `tgvComp` | Optional bring-up, analytic IC; `thermo = perfectGas` | CompNek5000 `tgvComp` | M1 | todo |
 | C-03 | Isentropic vortex | Convergence order; `thermo = perfectGas` | new | M1 | todo |
-| C-04 | `dgCompDMR3D`: `dmr2d` on a slab one element thick | Shocks, BCs, limiter | CompNek5000 `dmr2d` | M3 | wip (case written, T-52; AV and limiter not ported) |
+| C-04 | `dgCompDMR3D`: `dmr2d` on a slab one element thick | Shocks, BCs, limiter | CompNek5000 `dmr2d` | M3 | wip (runs at Mach 2, T-52; limiter written, T-37; AV not ported) |
 | C-05 | `det2d`, extruded (H2, 10 species) | Reacting | CompNek5000 `det2d` | M4 | todo |
 | C-06 | HIT at 64^3 and 128^3 | Weak scaling | C-01 | M5 | todo |
 | C-07 | 3D detonation | End goal | new | M6 | todo |
@@ -114,6 +114,8 @@ Stage is one of `configure`, `build`, `udf-compile`, `kernel-jit` or `run`.
 | B-05 | 2026-11-25 | - | run | Inviscid HLLC compHIT, dt = 1e-10: nekRS and CompNek5000 `stat_ref.dat` agree to 12-13 digits at every step up to 3.98e-8 s (K/K0 0.955345302345224 vs ...226). CompNek5000 goes NaN at 3.99e-8 s with no growth before it; nekRS continues smoothly to 4.48e-8 s, then omega2 jumps at 4.49e-8 and 4.50e-8 and it goes NaN at 4.51e-8 s. Primitives (clip off in both, Newton from 500 K, tol 1e-8, 1000 iterations) and `flux_hllc` are the same, so the different crash times are round-off reaching an under-resolved node (inviscid KEP is not entropy stable), not a porting difference. | explained | Validates T-18/T-19. A min(rho, p, T) / max Mach diagnostic would show where each code fails |
 | B-06 | 2026-11-25 | - | run | With dt = 1e-10 the run stopped one step early: `nrs_t::lastStepLocalSession` used an absolute endTime tolerance of 1e-10, a whole step, so the run ended at endTime - dt with a 2e-10 final step, and the last `stat_ref.dat` row (4.999e-7) was missing. | done | Tolerance is now 1e-4 of the previous dt (`src/app/nrs/nrs.cpp`); needs a nekRS rebuild |
 | B-07 | 2026-11-25 | - | run | `nekrs::dt` (`src/lib/nekrs.cpp`) aborts with "Invalid time step size" when dt < 1e-10. dt = 1e-10 is exactly at the floor; a smaller dt (finer mesh, higher N, or CFL control from T-20) would abort. | open | Make the floor relative, or drop it, when needed |
+| B-08 | 2026-12-01 | - | - | Likely bug in the Fortran 3D entropy-viscosity smoothing, `entrovisc.f:319` (`eval_enmu`, `if3d` branch): `entp6 = min(enmumax(e), enmutmp(ix,iy,tpz1,e))` reads the `+z` neighbour `tpz1` again, the same as `entp5` on line 318. It should read `tpz2` (the `-z` neighbour), as `entp2` and `entp4` do in x and y. So in 3D the smoothing counts `+z` twice and skips `-z`. 2D (`dmr2d`, `det2d`) is not affected. | open | Fix in the port (T-38): use `tpz2`. Results will then differ slightly from 3D CompNek5000 runs; report upstream |
+| B-09 | 2026-11-30 | polaris | run | `dgCompDMR3D` at Mach 10 aborts at step 5 with `Unreasonable FLUID CFL (value: inf)` (`nrs.cpp` L1152). Expected: no shock capturing yet, so rho or p goes negative at the shock. The par file now uses mach = 2 and the udf prints min(rho), min(p). | wip | Needs the positivity limiter (T-37, written, `positivityLimiter = yes` in the par file) and AV (T-38) |
 
 ### Bug report template
 

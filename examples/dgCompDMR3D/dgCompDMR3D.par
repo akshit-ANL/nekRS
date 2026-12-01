@@ -31,11 +31,13 @@ boundaryTypeMap = inflow, symmetry, outflowNeumann
 reacting = no
 splitChemistry = no
 clip = no
-positivityLimiter = no     # dmr2d uses .true.; not ported yet
+positivityLimiter = yes    # dmr2d uses .true.
 artificialViscosity = no   # dmr2d uses .true.; not ported yet
 fullInterfaceLLF = no
 
 # case inputs, read by dgCompDMR3D.udf (not by the plugin)
 [CASEDATA]
-mach = 10                  # Woodward & Colella. Without AV and the positivity
-                           # limiter Mach 10 is expected to fail; try mach = 2 first
+mach = 2                   # Woodward & Colella use 10. Without the limiter Mach 10 lost
+                           # positivity within a few steps; with the limiter alone it may
+                           # still be unstable (the limiter keeps rho, p > 0 but does not
+                           # damp oscillations). Raise mach step by step; AV comes next

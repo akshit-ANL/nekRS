@@ -326,7 +326,8 @@ lewis                       <float>                                    transport
 reacting                   true, false [D]
 splitChemistry              true, false [D]                            Strang-split chemistry when reacting
 clip                        true, false [D]                            clip T in the Newton solve
-positivityLimiter           true, false [D]                            Zhang-Shu
+positivityLimiter           true, false [D]                            Zhang-Shu limiter after each RK stage
+                                                                       (rho, rho Y_k, internal energy, entropy)
 artificialViscosity         true, false [D]                            entropy viscosity
 fullInterfaceLLF            true, false [D]
 

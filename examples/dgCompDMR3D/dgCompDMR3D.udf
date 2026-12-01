@@ -105,10 +105,21 @@ void UDF_ExecuteStep(double time, int tstep)
   const dfloat dt = nrs->dt[0];
   dgComp::step(time - dt, dt);
 
-  if (tstep % 100 == 0) {
+  // Without AV (and with positivityLimiter = no), the first sign of trouble is
+  // rho or p dropping towards zero near the shock. Print both every step
+  // early on, every 100 steps after, and whenever either is not positive.
+  auto mesh = nrs->meshV;
+  const auto offset = nrs->fieldOffset;
+  auto o_prim = dgComp::o_prim();
+  const dfloat rhoMin =
+      platform->linAlg->min(mesh->Nlocal, o_prim.slice(dgComp::prim::RHO * offset), platform->comm.mpiComm());
+  const dfloat pMin =
+      platform->linAlg->min(mesh->Nlocal, o_prim.slice(dgComp::prim::P * offset), platform->comm.mpiComm());
+  if (tstep <= 20 || tstep % 100 == 0 || !(rhoMin > 0) || !(pMin > 0)) {
     const auto lambda = dgComp::maxWaveSpeed();
     if (platform->comm.mpiRank() == 0) {
-      std::cout << "dgCompDMR3D: step " << tstep << "  max(|u| + a) = " << lambda << std::endl;
+      std::cout << "dgCompDMR3D: step " << tstep << "  min(rho) = " << rhoMin << "  min(p) = " << pMin
+                << "  max(|u| + a) = " << lambda << std::endl;
     }
   }
 }
